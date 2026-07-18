@@ -18,14 +18,19 @@
 依赖:
   - ROS2 Humble
   - rclpy, sensor_msgs
-  - rm_ros_interfaces (Movej, Jointpos)
+  - rm_ros_interfaces (Movej)
+  - control_msgs, trajectory_msgs (FollowJointTrajectory)
 """
 
 import rclpy
+from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory
+from rclpy.action import ActionClient
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
-from rm_ros_interfaces.msg import Gripperpick, Gripperset, Jointpos, Movej
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from rm_ros_interfaces.msg import Gripperpick, Gripperset, Movej
 import math
 import time
 import os
@@ -65,8 +70,12 @@ START_TOLERANCE_DEG = 1.0
 START_STABLE_SAMPLES = 5
 START_MOVE_TIMEOUT = 60.0
 
-# 官方角度透传模式。False 为低跟随，对发送周期的要求相对宽松。
-TRAJECTORY_FOLLOW = False
+# 回放交给官方 dual_rm_control：三次样条细分后以 20ms 周期稳定透传。
+CONTROLLER_PERIOD_S = 0.020
+CONTROLLER_SERVER_TIMEOUT_S = 10.0
+CONTROLLER_RESULT_MARGIN_S = 30.0
+MAX_RECORDED_STEP_DEG = 8.0
+MAX_SEGMENT_START_ERROR_DEG = 2.0
 
 
 # ============================================================
@@ -435,11 +444,15 @@ class DualArmPlayer(Node):
         self.right_movej_pub = self.create_publisher(
             Movej, f"/{right_ns}/rm_driver/movej_cmd", 10)
 
-        # 连续轨迹使用官方关节角 CANFD 透传接口，避免反复发送 MoveJ 重新规划。
-        self.left_trajectory_pub = self.create_publisher(
-            Jointpos, f"/{left_ns}/rm_driver/movej_canfd_cmd", 10)
-        self.right_trajectory_pub = self.create_publisher(
-            Jointpos, f"/{right_ns}/rm_driver/movej_canfd_cmd", 10)
+        # 连续轨迹交给官方 dual_rm_control。控制器负责三次样条细分和
+        # 20ms 稳定透传，避免 Python 用户态逐点发送造成通讯周期抖动。
+        self.left_trajectory_client = ActionClient(
+            self, FollowJointTrajectory,
+            f"/{left_ns}/follow_joint_trajectory")
+        self.right_trajectory_client = ActionClient(
+            self, FollowJointTrajectory,
+            f"/{right_ns}/follow_joint_trajectory")
+        self.active_trajectory_goals = []
 
         # 订阅关节状态 (双臂各自的命名空间话题)
         self.create_subscription(JointState, f"/{left_ns}/joint_states",
@@ -539,15 +552,6 @@ class DualArmPlayer(Node):
         msg.dof = DOF
         publisher.publish(msg)
 
-    def _send_trajectory_point(self, publisher, joints_rad):
-        """通过官方 movej_canfd_cmd 接口发送一个连续轨迹点。"""
-        msg = Jointpos()
-        msg.joint = list(joints_rad)
-        msg.follow = TRAJECTORY_FOLLOW
-        msg.expand = 0.0
-        msg.dof = DOF
-        publisher.publish(msg)
-
     @staticmethod
     def _max_joint_error_deg(actual_rad, target_rad):
         return max(
@@ -620,33 +624,166 @@ class DualArmPlayer(Node):
             f"{START_TOLERANCE_DEG:.1f}° 误差内")
 
     def _play_range(self, start_idx, end_idx, speed_scale):
-        """按记录时间戳，通过官方 CANFD 角度透传接口回放一段轨迹。"""
+        """通过官方 FollowJointTrajectory 控制器平滑回放一段轨迹。"""
         if speed_scale <= 0:
             raise ValueError("speed_scale 必须大于 0")
+        if not 0 <= start_idx <= end_idx < len(self.trajectory):
+            raise ValueError("回放帧范围无效")
 
-        segment_t0 = float(self.trajectory[start_idx]["t"])
-        wall_t0 = time.monotonic()
+        segment = self.trajectory[start_idx:end_idx + 1]
+        self._validate_playback_segment(segment)
+        left_goal = self._build_controller_goal(segment, "left_deg", "l_joint", speed_scale)
+        right_goal = self._build_controller_goal(segment, "right_deg", "r_joint", speed_scale)
+        commands = []
+        if left_goal is not None:
+            commands.append(("左臂", self.left_trajectory_client, left_goal))
+        if right_goal is not None:
+            commands.append(("右臂", self.right_trajectory_client, right_goal))
+        if not commands:
+            raise RuntimeError("轨迹段不包含任何机械臂关节点")
 
-        for i in range(start_idx, end_idx + 1):
-            if not rclpy.ok():
-                return False
+        for arm, client, _ in commands:
+            if not client.wait_for_server(timeout_sec=CONTROLLER_SERVER_TIMEOUT_S):
+                raise RuntimeError(
+                    f"{arm} FollowJointTrajectory 控制器未上线；请启动 dual_rm_control")
 
-            point_time = max(0.0, float(self.trajectory[i]["t"]) - segment_t0)
-            deadline = wall_t0 + point_time / speed_scale
-            while rclpy.ok():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                rclpy.spin_once(self, timeout_sec=min(remaining, 0.01))
+        send_futures = [client.send_goal_async(goal) for _, client, goal in commands]
+        goal_handles = [
+            self._wait_action_future(future, CONTROLLER_SERVER_TIMEOUT_S,
+                                     f"等待{commands[i][0]}轨迹接受")
+            for i, future in enumerate(send_futures)
+        ]
+        rejected = [commands[i][0] for i, handle in enumerate(goal_handles)
+                    if not handle.accepted]
+        if rejected:
+            for handle in goal_handles:
+                if handle.accepted:
+                    handle.cancel_goal_async()
+            raise RuntimeError(f"轨迹控制器拒绝任务: {rejected}")
 
-            pt = self.trajectory[i]
-            if pt["left_deg"]:
-                self._send_trajectory_point(
-                    self.left_trajectory_pub, deg_to_rad(pt["left_deg"]))
-            self._send_trajectory_point(
-                self.right_trajectory_pub, deg_to_rad(pt["right_deg"]))
+        duration = self._segment_duration(segment, speed_scale)
+        self.active_trajectory_goals = list(goal_handles)
+        result_futures = [handle.get_result_async() for handle in goal_handles]
+        results = []
+        try:
+            for i, future in enumerate(result_futures):
+                results.append(self._wait_action_future(
+                    future, duration + CONTROLLER_RESULT_MARGIN_S,
+                    f"等待{commands[i][0]}轨迹完成"))
+        except BaseException:
+            self.cancel_active_trajectories()
+            raise
+        finally:
+            self.active_trajectory_goals = []
 
+        failures = [commands[i][0] for i, result in enumerate(results)
+                    if result.status != GoalStatus.STATUS_SUCCEEDED]
+        if failures:
+            raise RuntimeError(f"轨迹控制异常结束: {failures}")
         return True
+
+    def cancel_active_trajectories(self):
+        """请求左右轨迹控制器取消当前目标，用于异常和人工中断。"""
+        handles = self.active_trajectory_goals
+        self.active_trajectory_goals = []
+        for handle in handles:
+            try:
+                handle.cancel_goal_async()
+            except Exception as error:
+                self.get_logger().error(f"取消轨迹失败: {error}")
+
+    def _wait_action_future(self, future, timeout_s, description):
+        deadline = time.monotonic() + timeout_s
+        while rclpy.ok() and not future.done() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.01)
+        if not future.done():
+            raise RuntimeError(f"{description}超时 ({timeout_s:.1f}s)")
+        error = future.exception()
+        if error is not None:
+            raise RuntimeError(f"{description}异常: {error}")
+        return future.result()
+
+    @staticmethod
+    def _duration_msg(seconds):
+        seconds = max(0.0, float(seconds))
+        whole = int(seconds)
+        nanosec = int(round((seconds - whole) * 1_000_000_000))
+        if nanosec >= 1_000_000_000:
+            whole += 1
+            nanosec -= 1_000_000_000
+        from builtin_interfaces.msg import Duration
+        return Duration(sec=whole, nanosec=nanosec)
+
+    def _segment_duration(self, segment, speed_scale):
+        recorded = max(0.0, float(segment[-1]["t"]) - float(segment[0]["t"]))
+        return max(CONTROLLER_PERIOD_S, recorded / speed_scale + CONTROLLER_PERIOD_S)
+
+    def _validate_playback_segment(self, segment):
+        previous_t = None
+        for index, point in enumerate(segment):
+            current_t = float(point["t"])
+            if not math.isfinite(current_t):
+                raise ValueError(f"轨迹时间戳非有限值: 第 {index} 帧")
+            if previous_t is not None and current_t <= previous_t:
+                raise ValueError(f"轨迹时间戳未严格递增: 第 {index} 帧")
+            previous_t = current_t
+            for key in ("left_deg", "right_deg"):
+                joints = point.get(key)
+                if joints is None:
+                    continue
+                if len(joints) != DOF or not all(math.isfinite(float(v)) for v in joints):
+                    raise ValueError(f"{key} 第 {index} 帧关节数据无效")
+
+        for key in ("left_deg", "right_deg"):
+            points = [point[key] for point in segment if point.get(key) is not None]
+            for index, (before, after) in enumerate(zip(points, points[1:]), 1):
+                jump = max(abs(float(b) - float(a)) for a, b in zip(before, after))
+                if jump > MAX_RECORDED_STEP_DEG:
+                    raise RuntimeError(
+                        f"{key} 相邻记录帧 {index-1}->{index} 跳变 {jump:.2f}°，"
+                        f"超过安全阈值 {MAX_RECORDED_STEP_DEG:.1f}°，拒绝回放")
+
+    def _build_controller_goal(self, segment, key, joint_prefix, speed_scale):
+        targets = [point for point in segment if point.get(key) is not None]
+        if not targets:
+            return None
+        current = self._get_current_joint_array(joint_prefix)
+        first_target = deg_to_rad(targets[0][key])
+        start_error = self._max_joint_error_deg(current, first_target)
+        if start_error > MAX_SEGMENT_START_ERROR_DEG:
+            raise RuntimeError(
+                f"{joint_prefix} 控制器起点误差 {start_error:.2f}°，超过 "
+                f"{MAX_SEGMENT_START_ERROR_DEG:.1f}°；拒绝发送可能产生阶跃的轨迹")
+
+        trajectory = JointTrajectory()
+        trajectory.joint_names = [f"{joint_prefix}{i}" for i in range(1, DOF + 1)]
+
+        # 当前反馈作为 t=0 边界，避免控制器接收轨迹时首条指令突然跳到记录点。
+        boundary = JointTrajectoryPoint()
+        boundary.positions = list(current)
+        boundary.velocities = [0.0] * DOF
+        boundary.accelerations = [0.0] * DOF
+        boundary.time_from_start = self._duration_msg(0.0)
+        trajectory.points.append(boundary)
+
+        source_t0 = float(targets[0]["t"])
+        last_time = 0.0
+        for source in targets:
+            target_time = ((float(source["t"]) - source_t0) / speed_scale
+                           + CONTROLLER_PERIOD_S)
+            target_time = max(target_time, last_time + CONTROLLER_PERIOD_S)
+            point = JointTrajectoryPoint()
+            point.positions = deg_to_rad(source[key])
+            # dual_rm_control 会读取这两个数组；明确补齐，边界速度设为零。
+            point.velocities = [0.0] * DOF
+            point.accelerations = [0.0] * DOF
+            point.time_from_start = self._duration_msg(target_time)
+            trajectory.points.append(point)
+            last_time = target_time
+
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        return goal
 
     def playback(self, speed_scale=1.0, segment_confirm=True, confirm_fn=None):
         """执行轨迹回放
@@ -1040,8 +1177,12 @@ def mode_replay():
 
     except KeyboardInterrupt:
         print("\n\n回放中断")
+        if 'node' in locals():
+            node.cancel_active_trajectories()
     except Exception as e:
         print(f"\n错误: {e}")
+        if 'node' in locals():
+            node.cancel_active_trajectories()
     finally:
         if rclpy.ok():
             rclpy.shutdown()

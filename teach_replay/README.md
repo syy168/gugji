@@ -68,7 +68,7 @@ TRIM_MIN_FRAMES = 10
 [1] [单轨迹] dual_arm_trajectory_20260717_120000.jsonl  (125.3 KB)
 ```
 
-选择“任务”后要求输入 `RUN`，随后按 `task.json` 执行全部轨迹和独立夹爪状态；选择“单轨迹”则沿用原来的流程：MoveJ 回起点、反馈到位、分 5 段确认并通过官方 `movej_canfd_cmd` 按时间戳回放。
+选择“任务”后要求输入 `RUN`，随后按 `task.json` 执行全部轨迹和独立夹爪状态；选择“单轨迹”则沿用原来的流程：MoveJ 回起点、反馈到位、分 5 段确认，并把整段带时间戳的轨迹提交给官方 `dual_rm_control` 的 `FollowJointTrajectory` Action。控制器执行三次样条细分，再以稳定的 20ms 周期向 `movej_canfd_cmd` 透传。
 
 `prepare_trajectory_for_playback()` 是后续视觉偏移适配的接入点。视觉、TF、IK 和插值模块最终仍需生成相同格式的双臂关节轨迹，底层透传接口保持不变。
 
@@ -98,7 +98,7 @@ python3 teach_replay/dual_arm_teach_replay.py replay
 
 | type | 作用 |
 |------|------|
-| `trajectory` | 加载 JSONL、检查衔接、按时间戳透传并等待终点 |
+| `trajectory` | 加载 JSONL、检查衔接、提交官方轨迹 Action 并等待终点 |
 | `gripper` | 执行 `pick`、`pick_on` 或 `position` 并等待结果 |
 | `navigation` | 通过 Woosh `ExecTask` 导航到后台预设点 `mark_no`，等待成功或超时取消 |
 | `wait` | 保持 ROS 回调处理的定时等待 |
@@ -112,8 +112,23 @@ python3 teach_replay/dual_arm_teach_replay.py replay
 
 - ROS2 Humble
 - `rm_ros_interfaces`（Movej、Jointpos、Gripperpick、Gripperset 消息）
+- `control_msgs`、`trajectory_msgs`、`action_msgs`
+- 真机回放前必须启动 `dual_rm_control`，提供左右臂 `follow_joint_trajectory` Action
 - 导航状态额外依赖 `woosh_robot_msgs`、`woosh_task_msgs` 和 `action_msgs`
 - rclpy, sensor_msgs
+
+### 位置阶跃保护
+
+为降低控制器 `0x4000` 位置指令阶跃告警，回放前和每段发送时会执行：
+
+- MoveJ 到起点后，根据关节反馈连续确认到位；
+- 把发送瞬间的实际关节反馈作为轨迹 `t=0` 边界点；
+- 检查轨迹时间戳严格递增、关节数和数值有效；
+- 相邻记录帧任一关节变化超过 `8°` 时拒绝回放；
+- 当前反馈与本段首帧误差超过 `2°` 时拒绝发送；
+- 左右臂 Action 均成功接受后才等待执行结果，超时或异常会取消轨迹。
+
+上述保护可以阻止明显的软件指令阶跃，但不能修复驱动器报告的 FOC 状态错误。若空载、低速、平滑轨迹仍出现 FOC 错误，应停止回放并检查机械臂使能、关节故障码、供电、负载和驱动器状态。
 
 ## 数据格式
 
