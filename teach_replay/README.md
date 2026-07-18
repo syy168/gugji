@@ -30,13 +30,16 @@ python3 dual_arm_teach_replay.py replay
 ## 回放模式
 
 1. 选择要回放的轨迹文件
-2. 确认后自动平滑移动到轨迹起点
-3. 逐段确认回放（分 5 段）
+2. 确认后通过一次 `MoveJ` 移动到轨迹起点
+3. 根据左右臂关节反馈等待双臂稳定到位
+4. 通过官方 `movej_canfd_cmd` 角度透传接口，按记录时间戳逐段回放（分 5 段）
+
+`prepare_trajectory_for_playback()` 是后续视觉偏移适配的接入点。视觉、TF、IK 和插值模块最终仍需生成相同格式的双臂关节轨迹，底层透传接口保持不变。
 
 ## 依赖
 
 - ROS2 Humble
-- `rm_ros_interfaces`（Movej 消息）
+- `rm_ros_interfaces`（Movej、Jointpos 消息）
 - rclpy, sensor_msgs
 
 ## 数据格式

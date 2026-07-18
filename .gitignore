@@ -18,6 +18,7 @@ Thumbs.db
 
 # Data
 data/
+results/
 
 # Config overrides
 config/*.local.yaml

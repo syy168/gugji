@@ -18,13 +18,13 @@
 依赖:
   - ROS2 Humble
   - rclpy, sensor_msgs
-  - rm_ros_interfaces (Movej)
+  - rm_ros_interfaces (Movej, Jointpos)
 """
 
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from rm_ros_interfaces.msg import Movej
+from rm_ros_interfaces.msg import Jointpos, Movej
 import math
 import time
 import os
@@ -35,6 +35,9 @@ import sys
 import threading
 from datetime import datetime
 from pathlib import Path
+import logging
+import termios
+import fcntl
 
 
 # ============================================================
@@ -44,13 +47,18 @@ RECORD_DIR = Path(__file__).resolve().parent.parent / "data"
 
 # 关节数
 DOF = 6
+
 # 录制频率 (Hz)
 RECORD_HZ = 50
 RECORD_INTERVAL = 1.0 / RECORD_HZ
-# 回放时每个点位的等待时间 (秒)
-REPLAY_POINT_INTERVAL = 0.05
-# 移动到起点的步数
-MOVE_TO_START_SEGMENTS = 100
+
+# 回到轨迹起点后的到位判定
+START_TOLERANCE_DEG = 1.0
+START_STABLE_SAMPLES = 5
+START_MOVE_TIMEOUT = 60.0
+
+# 官方角度透传模式。False 为低跟随，对发送周期的要求相对宽松。
+TRAJECTORY_FOLLOW = False
 
 
 # ============================================================
@@ -72,6 +80,28 @@ def format_joints_rows(deg_list):
     """返回两行紧凑的关节显示，每行3个关节"""
     parts = [f"J{i+1}:{deg_list[i]:7.2f}" for i in range(min(len(deg_list), DOF))]
     return " ".join(parts[:3]), " ".join(parts[3:])
+
+
+# ============================================================
+# 终端工具
+# ============================================================
+def setup_clean_console():
+    """将 ROS 日志重定向到 stderr，避免与 print 输出混叠"""
+    import rclpy.logging
+    # 强制日志输出到 stderr
+    os.environ["RCUTILS_CONSOLE_OUTPUT_TARGET"] = "stderr"
+    os.environ["RCUTILS_CONSOLE_OUTPUT_FORMAT"] = "[{severity}] [{name}]: {message}"
+    try:
+        rclpy.logging.reset_logger_config()
+    except Exception:
+        pass
+    # 抑制 Python logging 避免干扰
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+
+
+def clear_console_line():
+    """清除当前行 (终端转义)"""
+    print(end="\r\033[K", flush=True)
 
 
 # ============================================================
@@ -167,7 +197,7 @@ class DualArmRecorder(Node):
                 f.write(json.dumps(record) + "\n")
 
         self.get_logger().info(f"已保存 {len(self.recorded_data)} 帧到 {filepath}")
-        return str(filepath)
+        return filepath
 
     def get_status_text(self):
         lines = []
@@ -189,20 +219,32 @@ class DualArmPlayer(Node):
 
         # 加载轨迹
         self.filepath = Path(filepath)
-        self.trajectory = self._load_trajectory()
-        if not self.trajectory:
+        self.source_trajectory = self._load_trajectory()
+        if not self.source_trajectory:
             raise RuntimeError(f"无法加载轨迹: {filepath}")
+        self.trajectory = self.prepare_trajectory_for_playback(self.source_trajectory)
 
         # 当前关节状态
         self.current_joints = {}  # { "l_joint1": rad, ... }
         self._got_initial = False
 
-        # 发布 MoveJ 指令 (双臂)
-        self.left_pub = self.create_publisher(Movej, f"{left_ns}/rm_driver/movej_cmd", 10)
-        self.right_pub = self.create_publisher(Movej, f"{right_ns}/rm_driver/movej_cmd", 10)
+        # 点到点 MoveJ 仅用于回到轨迹起点。
+        self.left_movej_pub = self.create_publisher(
+            Movej, f"/{left_ns}/rm_driver/movej_cmd", 10)
+        self.right_movej_pub = self.create_publisher(
+            Movej, f"/{right_ns}/rm_driver/movej_cmd", 10)
 
-        # 订阅关节状态 (全局 /joint_states, 用名称前缀区分)
-        self.create_subscription(JointState, "/joint_states", self._joint_cb, 10)
+        # 连续轨迹使用官方关节角 CANFD 透传接口，避免反复发送 MoveJ 重新规划。
+        self.left_trajectory_pub = self.create_publisher(
+            Jointpos, f"/{left_ns}/rm_driver/movej_canfd_cmd", 10)
+        self.right_trajectory_pub = self.create_publisher(
+            Jointpos, f"/{right_ns}/rm_driver/movej_canfd_cmd", 10)
+
+        # 订阅关节状态 (双臂各自的命名空间话题)
+        self.create_subscription(JointState, f"/{left_ns}/joint_states",
+                                 lambda msg: self._joint_cb(msg), 10)
+        self.create_subscription(JointState, f"/{right_ns}/joint_states",
+                                 lambda msg: self._joint_cb(msg), 10)
 
         # 定时器用于等待初始化
         self._init_timer = self.create_timer(0.1, self._wait_init)
@@ -233,6 +275,24 @@ class DualArmPlayer(Node):
                     })
         self.get_logger().info(f"已加载 {len(data)} 帧轨迹")
         return data
+
+    def prepare_trajectory_for_playback(self, source_trajectory):
+        """生成本次实际执行的轨迹。
+
+        当前保持示教关节角不变。后续视觉适配应在这里接入：先根据
+        ArUco/TF 得到目标偏移，再修正关键帧末端位姿、执行 IK 和插值，
+        最终仍输出与 source_trajectory 相同结构的关节轨迹。这样底层官方
+        CANFD 发送逻辑无需感知视觉和运动学细节。
+        """
+        return [
+            {
+                "t": point["t"],
+                "left_deg": (list(point["left_deg"])
+                             if point["left_deg"] is not None else None),
+                "right_deg": list(point["right_deg"]),
+            }
+            for point in source_trajectory
+        ]
 
     def _wait_init(self):
         # 检查是否收到了左右臂各 6 个关节
@@ -265,26 +325,109 @@ class DualArmPlayer(Node):
         msg.joint = joints_rad + [0.0] * (7 - len(joints_rad))  # 补齐 7 维
         msg.speed = speed
         msg.block = False
+        msg.trajectory_connect = 0
+        msg.dof = DOF
         publisher.publish(msg)
 
-    def move_to_start(self, left_target_deg, right_target_deg, speed=20):
-        """平滑移动到轨迹起点"""
-        left_current = self._get_current_joint_array("l_joint")
-        right_current = self._get_current_joint_array("r_joint")
-        left_target_rad = deg_to_rad(left_target_deg)
-        right_target_rad = deg_to_rad(right_target_deg)
+    def _send_trajectory_point(self, publisher, joints_rad):
+        """通过官方 movej_canfd_cmd 接口发送一个连续轨迹点。"""
+        msg = Jointpos()
+        msg.joint = list(joints_rad)
+        msg.follow = TRAJECTORY_FOLLOW
+        msg.expand = 0.0
+        msg.dof = DOF
+        publisher.publish(msg)
 
-        self.get_logger().info("正在移动到轨迹起点...")
-        for step in range(1, MOVE_TO_START_SEGMENTS + 1):
-            ratio = step / MOVE_TO_START_SEGMENTS
-            l_interp = [lc + (lt - lc) * ratio for lc, lt in zip(left_current, left_target_rad)]
-            r_interp = [rc + (rt - rc) * ratio for rc, rt in zip(right_current, right_target_rad)]
-            rclpy.spin_once(self, timeout_sec=0.01)
-            self._send_movej(self.left_pub, l_interp, speed=speed)
-            self._send_movej(self.right_pub, r_interp, speed=speed)
-            time.sleep(0.02)  # 约 50Hz 插值
-        time.sleep(0.5)
-        self.get_logger().info("已到达轨迹起点")
+    @staticmethod
+    def _max_joint_error_deg(actual_rad, target_rad):
+        return max(
+            abs(math.degrees(actual - target))
+            for actual, target in zip(actual_rad, target_rad)
+        )
+
+    def _wait_for_start(self, left_target_rad, right_target_rad,
+                        timeout=START_MOVE_TIMEOUT):
+        """等待所有受控机械臂到达起点，并连续多帧保持在误差范围内。"""
+        deadline = time.monotonic() + timeout
+        stable_samples = 0
+        last_report = 0.0
+
+        while rclpy.ok():
+            rclpy.spin_once(self, timeout_sec=0.05)
+
+            errors = []
+            if left_target_rad is not None:
+                errors.append(self._max_joint_error_deg(
+                    self._get_current_joint_array("l_joint"), left_target_rad))
+            if right_target_rad is not None:
+                errors.append(self._max_joint_error_deg(
+                    self._get_current_joint_array("r_joint"), right_target_rad))
+
+            max_error = max(errors, default=0.0)
+            if max_error <= START_TOLERANCE_DEG:
+                stable_samples += 1
+                if stable_samples >= START_STABLE_SAMPLES:
+                    return
+            else:
+                stable_samples = 0
+
+            now = time.monotonic()
+            if now - last_report >= 1.0:
+                self.get_logger().info(
+                    f"等待到达轨迹起点，最大关节误差 {max_error:.2f}°")
+                last_report = now
+
+            if now >= deadline:
+                raise RuntimeError(
+                    f"回到轨迹起点超时（{timeout:.0f}s），"
+                    f"最大关节误差 {max_error:.2f}°，已禁止重放")
+
+        raise RuntimeError("ROS2 已停止，无法确认机械臂到达轨迹起点")
+
+    def move_to_start(self, left_target_deg, right_target_deg, speed=20):
+        """各发送一次官方 MoveJ，并根据关节反馈等待双臂真正到位。"""
+        left_target_rad = deg_to_rad(left_target_deg) if left_target_deg else None
+        right_target_rad = deg_to_rad(right_target_deg) if right_target_deg else None
+
+        self.get_logger().info("正在通过 MoveJ 移动到轨迹起点...")
+        if left_target_rad is not None:
+            self._send_movej(self.left_movej_pub, left_target_rad, speed=speed)
+        if right_target_rad is not None:
+            self._send_movej(self.right_movej_pub, right_target_rad, speed=speed)
+
+        self._wait_for_start(left_target_rad, right_target_rad)
+        self.get_logger().info(
+            f"双臂已到达轨迹起点，并连续 {START_STABLE_SAMPLES} 帧保持在 "
+            f"{START_TOLERANCE_DEG:.1f}° 误差内")
+
+    def _play_range(self, start_idx, end_idx, speed_scale):
+        """按记录时间戳，通过官方 CANFD 角度透传接口回放一段轨迹。"""
+        if speed_scale <= 0:
+            raise ValueError("speed_scale 必须大于 0")
+
+        segment_t0 = float(self.trajectory[start_idx]["t"])
+        wall_t0 = time.monotonic()
+
+        for i in range(start_idx, end_idx + 1):
+            if not rclpy.ok():
+                return False
+
+            point_time = max(0.0, float(self.trajectory[i]["t"]) - segment_t0)
+            deadline = wall_t0 + point_time / speed_scale
+            while rclpy.ok():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                rclpy.spin_once(self, timeout_sec=min(remaining, 0.01))
+
+            pt = self.trajectory[i]
+            if pt["left_deg"]:
+                self._send_trajectory_point(
+                    self.left_trajectory_pub, deg_to_rad(pt["left_deg"]))
+            self._send_trajectory_point(
+                self.right_trajectory_pub, deg_to_rad(pt["right_deg"]))
+
+        return True
 
     def playback(self, speed_scale=1.0, segment_confirm=True, confirm_fn=None):
         """执行轨迹回放
@@ -325,29 +468,16 @@ class DualArmPlayer(Node):
                     self.get_logger().info("用户取消")
                     return
 
-                # 执行该段
-                for i in range(start_idx, end_idx + 1):
-                    if not rclpy.ok():
-                        return
-                    pt = self.trajectory[i]
-                    if pt["left_deg"]:
-                        self._send_movej(self.left_pub, deg_to_rad(pt["left_deg"]), speed=20)
-                    self._send_movej(self.right_pub, deg_to_rad(pt["right_deg"]), speed=20)
-                    time.sleep(REPLAY_POINT_INTERVAL / speed_scale)
+                # 使用官方角度透传接口，并按本段记录时间戳执行。
+                if not self._play_range(start_idx, end_idx, speed_scale):
+                    return
 
                 print(f"  ✓ 第 {seg_idx+1} 段完成\n")
         else:
             # 连续回放
             self.get_logger().info(f"开始连续回放 {total} 帧...")
-            for i, pt in enumerate(self.trajectory):
-                if not rclpy.ok():
-                    return
-                if i % 100 == 0:
-                    print(f"  进度: {i}/{total}", end="\r")
-                if pt["left_deg"]:
-                    self._send_movej(self.left_pub, deg_to_rad(pt["left_deg"]), speed=20)
-                self._send_movej(self.right_pub, deg_to_rad(pt["right_deg"]), speed=20)
-                time.sleep(REPLAY_POINT_INTERVAL / speed_scale)
+            if not self._play_range(0, total - 1, speed_scale):
+                return
             print(f"\n回放完成 ({total} 帧)")
 
 
@@ -423,6 +553,7 @@ def list_saved_files():
 def mode_record():
     """录制模式"""
     rclpy.init()
+    setup_clean_console()
     node = DualArmRecorder()
     reader = KeyboardReader()
     reader.start()
@@ -433,13 +564,18 @@ def mode_record():
     print_help()
 
     # 等待连接
-    print("等待机械臂连接...")
+    print("等待机械臂连接...", end="", flush=True)
     start_wait = time.time()
     while time.time() - start_wait < 10:
         rclpy.spin_once(node, timeout_sec=0.1)
         if node.has_left and node.has_right:
+            clear_console_line()
             print("双臂已连接!")
             break
+
+    # 录制状态提示行
+    status_hint = ""
+    last_recording = False
 
     # 显示循环
     try:
@@ -455,20 +591,56 @@ def mode_record():
                     else:
                         node.start_recording()
                 elif ch == "s" or ch == "S":
-                    node.stop_recording()
+                    was_recording = node.recording
+                    if was_recording:
+                        node.stop_recording()
                     path = node.save_to_file()
+                    if path:
+                        clear_console_line()
+                        print(f"  已保存: {Path(path).name}  ({len(node.recorded_data)} 帧)")
+                    elif not was_recording:
+                        clear_console_line()
+                        print("  没有数据可保存")
                 elif ch == "q" or ch == "Q":
                     if node.recording:
                         node.stop_recording()
                         node.save_to_file()
                     raise KeyboardInterrupt
                 elif ch == " ":
-                    print("  [标记] 关键点已记录 (帧 {})".format(len(node.recorded_data)))
+                    if node.recording:
+                        clear_console_line()
+                        print(f"  [标记] 关键点 (帧 {len(node.recorded_data)})")
 
-            time.sleep(0.1)
+            # --- 状态行刷新 ---
+            if node.recording:
+                elapsed = (node.get_clock().now().nanoseconds - node.rec_start_time) / 1e9
+                fps = len(node.recorded_data) / elapsed if elapsed > 0 else 0
+                left_str = format_joints(rad_to_deg(node.left_joints)) if node.has_left else "N/A"
+                right_str = format_joints(rad_to_deg(node.right_joints))
+                hint = f"  [录制中]  {len(node.recorded_data)} 帧 | {elapsed:.1f}s | {fps:.1f} Hz"
+                hint += f"  |  左: {left_str}"
+                hint += f"  |  右: {right_str}"
+                # 用 \r 覆盖整行
+                print(f"\r{hint}\033[K", end="", flush=True)
+                status_hint = hint
+                last_recording = True
+            elif last_recording:
+                # 刚停止录制 — 清除状态行
+                clear_console_line()
+                last_recording = False
+                status_hint = ""
+            elif not status_hint:
+                # 空闲提示一行
+                hint = "  按 [R] 录制  [S] 保存  [Space] 标记  [Q] 退出"
+                print(f"\r{hint}\033[K", end="", flush=True)
+                status_hint = hint
+
+            # 短 spin 取代 sleep，让定时器回调能及时触发
+            rclpy.spin_once(node, timeout_sec=0.01)
 
     except KeyboardInterrupt:
-        print("\n退出录制程序")
+        print("")
+        print("退出录制程序")
         if node.recording:
             node.stop_recording()
             node.save_to_file()
@@ -525,7 +697,7 @@ def mode_replay():
 
         if inp == "s":
             node.move_to_start(
-                first["left_deg"] if first["left_deg"] else node._get_current_joint_array("l_joint"),
+                first["left_deg"],
                 first["right_deg"],
                 speed=20,
             )
