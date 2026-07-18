@@ -785,7 +785,7 @@ class DualArmPlayer(Node):
         goal.trajectory = trajectory
         return goal
 
-    def playback(self, speed_scale=1.0, segment_confirm=True, confirm_fn=None):
+    def playback(self, speed_scale=1.0, segment_confirm=False, confirm_fn=None):
         """执行轨迹回放
 
         参数:
@@ -1166,14 +1166,12 @@ def mode_replay():
                 speed=20,
             )
 
-            # 第二步: 分段回放
-            print(f"\n即将回放 {total_frames} 帧 (分 5 段)")
-
-            def confirm(seg_idx, total_segs):
-                inp = input(f"  执行第 {seg_idx+1}/{total_segs} 段? (s=确认, 其他=取消): ").strip().lower()
-                return inp == "s"
-
-            node.playback(speed_scale=1.0, segment_confirm=True, confirm_fn=confirm)
+            # 第二步：整条轨迹作为一个 Action 连续执行，避免人为分段造成停顿。
+            inp = input(
+                f"\n连续执行整条轨迹 ({total_frames} 帧)? "
+                "(s=确认, 其他=取消): ").strip().lower()
+            if inp == "s":
+                node.playback(speed_scale=1.0, segment_confirm=False)
 
     except KeyboardInterrupt:
         print("\n\n回放中断")

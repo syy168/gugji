@@ -68,7 +68,7 @@ TRIM_MIN_FRAMES = 10
 [1] [单轨迹] dual_arm_trajectory_20260717_120000.jsonl  (125.3 KB)
 ```
 
-选择“任务”后要求输入 `RUN`，随后按 `task.json` 执行全部轨迹和独立夹爪状态；选择“单轨迹”则沿用原来的流程：MoveJ 回起点、反馈到位、分 5 段确认，并把整段带时间戳的轨迹提交给官方 `dual_rm_control` 的 `FollowJointTrajectory` Action。控制器执行三次样条细分，再以稳定的 20ms 周期向 `movej_canfd_cmd` 透传。
+选择“任务”后要求输入 `RUN`，随后按 `task.json` 执行全部轨迹和独立夹爪状态；选择“单轨迹”时先通过 MoveJ 回起点并确认到位，再经一次人工确认，把整条带时间戳的轨迹作为一个目标提交给官方 `dual_rm_control` 的 `FollowJointTrajectory` Action。控制器执行三次样条细分，再以稳定的 20ms 周期向 `movej_canfd_cmd` 透传。程序不再人为分成 5 段，避免段间减速、停顿和重新起步。
 
 `prepare_trajectory_for_playback()` 是后续视觉偏移适配的接入点。视觉、TF、IK 和插值模块最终仍需生成相同格式的双臂关节轨迹，底层透传接口保持不变。
 
