@@ -65,7 +65,7 @@ def deg_to_rad(deg_list):
 
 
 def format_joints(deg_list):
-    return "  ".join(f"J{i+1}:{deg_list[i]:8.2f}" for i in range(min(len(deg_list), DOF)))
+    return " ".join(f"J{i+1}:{deg_list[i]:7.2f}" for i in range(min(len(deg_list), DOF)))
 
 
 # ============================================================
@@ -166,13 +166,13 @@ class DualArmRecorder(Node):
     def get_status_text(self):
         lines = []
         lines.append(f"状态: {'● 录制中' if self.recording else '○ 待机'}")
-        lines.append(f"左臂: {'已连接' if self.has_left else '等待...'}")
-        lines.append(f"右臂: {'已连接' if self.has_right else '等待...'}")
-        lines.append(f"已录帧数: {len(self.recorded_data)}")
+        l_status = '✓' if self.has_left else '...'
+        r_status = '✓' if self.has_right else '...'
+        lines.append(f"左臂[{l_status}]  右臂[{r_status}]  帧数:{len(self.recorded_data)}")
         if self.has_left:
-            lines.append(f"左关节: {format_joints(rad_to_deg(self.left_joints))}")
+            lines.append(f"  左: {format_joints(rad_to_deg(self.left_joints))}")
         if self.has_right:
-            lines.append(f"右关节: {format_joints(rad_to_deg(self.right_joints))}")
+            lines.append(f"  右: {format_joints(rad_to_deg(self.right_joints))}")
         return "\n".join(lines)
 
 
@@ -466,13 +466,9 @@ def mode_record():
                     print("  [标记] 关键点已记录 (帧 {})".format(len(node.recorded_data)))
 
             # 显示状态（隔一段时间刷新）
-            print("\033[2J\033[H")  # 清屏
-            print("=" * 60)
-            print("  双臂轨迹录制程序")
-            print("=" * 60)
+            print("\n" + "-" * 40)
             print(node.get_status_text())
-            print()
-            print("  R: 录制/停止  S: 保存  Q: 退出  Space: 标记")
+            print("  R:录制/停止  S:保存  Space:标记  Q:退出")
             time.sleep(0.2)
 
     except KeyboardInterrupt:
