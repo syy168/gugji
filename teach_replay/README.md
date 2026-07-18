@@ -20,12 +20,28 @@ python3 dual_arm_teach_replay.py replay
 
 | 按键 | 功能 |
 |------|------|
-| R | 开始/停止录制 |
-| S | 保存轨迹到 data/ 目录 |
+| R | 开始/结束一段轨迹，结束后自动保存 JSONL |
+| 1 | 闭合左夹爪，成功后写入状态机 |
+| 2 | 打开左夹爪，成功后写入状态机 |
+| 3 | 闭合右夹爪，成功后写入状态机 |
+| 4 | 打开右夹爪，成功后写入状态机 |
+| S | 保存当前任务状态机 JSON |
 | Space | 标记关键点 |
-| Q | 退出（自动保存） |
+| Q | 保存任务并退出 |
 
-录制结果保存为 JSONL 格式：`data/dual_arm_trajectory_YYYYMMDD_HHMMSS.jsonl`
+一次启动对应一个任务录制会话，输出结构：
+
+```text
+data/recorded_task_YYYYMMDD_HHMMSS/
+├── trajectory_001.jsonl
+├── trajectory_002.jsonl
+├── trajectory_003.jsonl
+└── task.json
+```
+
+例如依次操作 `R→R、R→R、1、3、R→R、2、4、S`，会记录三段轨迹，并依次记录左闭合、右闭合、左打开和右打开。每个动作只控制指定夹爪，并在该侧 result 成功后写入任务。
+
+录制终端只显示帧数、时长和采样频率，不显示实时关节角。
 
 ## 回放模式
 
@@ -36,10 +52,39 @@ python3 dual_arm_teach_replay.py replay
 
 `prepare_trajectory_for_playback()` 是后续视觉偏移适配的接入点。视觉、TF、IK 和插值模块最终仍需生成相同格式的双臂关节轨迹，底层透传接口保持不变。
 
+## JSON 任务状态机
+
+`task_state_machine.py` 将多条轨迹、夹爪动作和等待组合为可配置任务：
+
+```text
+轨迹1 → 轨迹2 → 左夹爪闭合 → 右夹爪闭合
+→ 等待稳定 → 轨迹3 → 左夹爪打开 → 右夹爪打开
+```
+
+```bash
+cp teach_replay/task.example.json teach_replay/task.local.json
+python3 teach_replay/task_state_machine.py teach_replay/task.local.json
+```
+
+程序要求输入 `RUN` 后才会开始。轨迹路径相对于任务 JSON 解析。通常只有第一条轨迹设置 `move_to_start: true`；后续轨迹会检查当前位置与轨迹起点的衔接误差。每条轨迹结束后等待双臂到位；每个夹爪状态必须且只能指定左侧或右侧，等待该侧官方 result。失败默认进入 `abort` 并发送 `move_stop_cmd`。
+
+支持的状态类型：
+
+| type | 作用 |
+|------|------|
+| `trajectory` | 加载 JSONL、检查衔接、按时间戳透传并等待终点 |
+| `gripper` | 执行 `pick`、`pick_on` 或 `position` 并等待结果 |
+| `wait` | 保持 ROS 回调处理的定时等待 |
+| `end` | 结束任务，可配置停止双臂 |
+
+任务日志保存在任务 JSON 同目录的 `task_logs/`。
+
+> 示例的 `position: 1000` 是否对应完全打开必须在现场低风险验证。驱动返回成功不等于已经确认抓住物体。
+
 ## 依赖
 
 - ROS2 Humble
-- `rm_ros_interfaces`（Movej、Jointpos 消息）
+- `rm_ros_interfaces`（Movej、Jointpos、Gripperpick、Gripperset 消息）
 - rclpy, sensor_msgs
 
 ## 数据格式

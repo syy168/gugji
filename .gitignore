@@ -19,6 +19,9 @@ Thumbs.db
 # Data
 data/
 results/
+task_logs/
+teach_replay/task_logs/
 
 # Config overrides
 config/*.local.yaml
+trajectory_adaptation/*.local.yaml

@@ -24,7 +24,8 @@
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from rm_ros_interfaces.msg import Jointpos, Movej
+from std_msgs.msg import Bool
+from rm_ros_interfaces.msg import Gripperpick, Gripperset, Jointpos, Movej
 import math
 import time
 import os
@@ -123,12 +124,28 @@ class DualArmRecorder(Node):
         self.recording = False
         self.rec_start_time = 0.0
         self.recorded_data = []  # [(timestamp_ns, left_deg[6], right_deg[6]), ...]
+        self.gripper_results = {}
 
         # 订阅关节状态
         self.create_subscription(JointState, f"/{left_ns}/joint_states",
                                  lambda msg: self._joint_cb(msg, "left"), 10)
         self.create_subscription(JointState, f"/{right_ns}/joint_states",
                                  lambda msg: self._joint_cb(msg, "right"), 10)
+
+        # 左右夹爪各自的命令与完成反馈，用于独立执行并记录动作。
+        self.gripper_publishers = {}
+        for arm, namespace in (("left", left_ns), ("right", right_ns)):
+            prefix = f"/{namespace}/rm_driver"
+            self.gripper_publishers[(arm, "pick")] = self.create_publisher(
+                Gripperpick, f"{prefix}/set_gripper_pick_cmd", 10)
+            self.gripper_publishers[(arm, "position")] = self.create_publisher(
+                Gripperset, f"{prefix}/set_gripper_position_cmd", 10)
+            self.create_subscription(
+                Bool, f"{prefix}/set_gripper_pick_result",
+                lambda msg, a=arm: self._gripper_cb(a, "pick", msg), 10)
+            self.create_subscription(
+                Bool, f"{prefix}/set_gripper_position_result",
+                lambda msg, a=arm: self._gripper_cb(a, "position", msg), 10)
 
         # 录制定时器
         self.create_timer(RECORD_INTERVAL, self._record_tick)
@@ -144,6 +161,41 @@ class DualArmRecorder(Node):
             else:
                 self.right_joints = list(msg.position[:DOF])
                 self.has_right = True
+
+    def _gripper_cb(self, arm, command, msg):
+        self.gripper_results[(arm, command)] = bool(msg.data)
+
+    def operate_gripper(self, arm, command, speed=200, force=200,
+                        position=1000, timeout_ms=3000,
+                        result_timeout_s=6.0):
+        """控制指定夹爪，并等待该侧官方 result。"""
+        if self.recording:
+            raise RuntimeError("请先结束当前轨迹段，再操作夹爪")
+        if arm not in ("left", "right"):
+            raise ValueError(f"不支持的机械臂: {arm}")
+        if command not in ("pick", "position"):
+            raise ValueError(f"不支持的夹爪命令: {command}")
+        self.gripper_results[(arm, command)] = None
+        if command == "pick":
+            msg = Gripperpick()
+            msg.speed = int(speed)
+            msg.force = int(force)
+        else:
+            msg = Gripperset()
+            msg.position = int(position)
+        msg.block = True
+        msg.timeout = int(timeout_ms)
+        self.gripper_publishers[(arm, command)].publish(msg)
+
+        deadline = time.monotonic() + result_timeout_s
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            result = self.gripper_results[(arm, command)]
+            if result is False:
+                raise RuntimeError(f"{arm} 夹爪执行失败")
+            if result is True:
+                return
+        raise RuntimeError(f"等待 {arm} 夹爪执行结果超时")
 
     def _record_tick(self):
         if not self.recording:
@@ -208,6 +260,100 @@ class DualArmRecorder(Node):
         return "\n".join(lines)
 
 
+class TaskRecordingSession:
+    """把多段轨迹和夹爪动作整理成可执行的任务状态机。"""
+
+    def __init__(self, recorder):
+        self.recorder = recorder
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        self.task_name = f"recorded_task_{timestamp}"
+        self.directory = RECORD_DIR / self.task_name
+        self.directory.mkdir(parents=True, exist_ok=False)
+        self.steps = []
+        self.trajectory_count = 0
+        self.task_path = self.directory / "task.json"
+
+    def stop_and_store_segment(self):
+        if not self.recorder.recording:
+            return None
+        self.recorder.stop_recording()
+        if not self.recorder.recorded_data:
+            raise RuntimeError("当前轨迹段没有有效双臂数据")
+        self.trajectory_count += 1
+        filename = f"trajectory_{self.trajectory_count:03d}.jsonl"
+        path = self.recorder.save_to_file(self.directory / filename)
+        self.steps.append({
+            "type": "trajectory",
+            "file": filename,
+            "move_to_start": self.trajectory_count == 1,
+            "speed_scale": 1.0,
+            "wait_until_reached": True,
+        })
+        return path
+
+    def record_gripper(self, arm, command):
+        if command == "pick":
+            self.recorder.operate_gripper(
+                arm, "pick", speed=200, force=200,
+                timeout_ms=3000, result_timeout_s=6.0)
+            self.steps.append({
+                "type": "gripper", "arms": [arm],
+                "command": "pick", "speed": 200, "force": 200,
+                "block": True, "timeout_ms": 3000,
+                "wait_for_result": True,
+            })
+        elif command == "position":
+            self.recorder.operate_gripper(
+                arm, "position", position=1000,
+                timeout_ms=3000, result_timeout_s=6.0)
+            self.steps.append({
+                "type": "gripper", "arms": [arm],
+                "command": "position", "position": 1000,
+                "block": True, "timeout_ms": 3000,
+                "wait_for_result": True,
+            })
+        else:
+            raise ValueError(command)
+
+    def write_task(self):
+        if self.recorder.recording:
+            self.stop_and_store_segment()
+        if not self.steps:
+            return None
+
+        states = {}
+        state_names = []
+        for index, step in enumerate(self.steps, start=1):
+            name = f"step_{index:03d}_{step['type']}"
+            state_names.append(name)
+            states[name] = dict(step)
+        for index, name in enumerate(state_names):
+            states[name]["next"] = (
+                state_names[index + 1] if index + 1 < len(state_names) else "finished")
+        states["finished"] = {"type": "end", "result": "success"}
+        states["abort"] = {"type": "end", "result": "failure", "stop_arms": True}
+
+        task = {
+            "schema_version": 1,
+            "task_name": self.task_name,
+            "created": datetime.now().isoformat(timespec="milliseconds"),
+            "entry_state": state_names[0],
+            "defaults": {
+                "joint_tolerance_deg": 1.0,
+                "stable_samples": 5,
+                "trajectory_timeout_s": 60.0,
+                "gripper_timeout_s": 6.0,
+                "join_tolerance_deg": 2.0,
+                "max_state_transitions": 100,
+                "on_failure": "abort",
+            },
+            "states": states,
+        }
+        with open(self.task_path, "w", encoding="utf-8") as stream:
+            json.dump(task, stream, ensure_ascii=False, indent=2)
+        return self.task_path
+
+
 # ============================================================
 # 回放节点
 # ============================================================
@@ -218,11 +364,10 @@ class DualArmPlayer(Node):
         self.right_ns = right_ns
 
         # 加载轨迹
-        self.filepath = Path(filepath)
-        self.source_trajectory = self._load_trajectory()
-        if not self.source_trajectory:
-            raise RuntimeError(f"无法加载轨迹: {filepath}")
-        self.trajectory = self.prepare_trajectory_for_playback(self.source_trajectory)
+        self.filepath = None
+        self.source_trajectory = []
+        self.trajectory = []
+        self.load_trajectory(filepath)
 
         # 当前关节状态
         self.current_joints = {}  # { "l_joint1": rad, ... }
@@ -252,6 +397,15 @@ class DualArmPlayer(Node):
     def _joint_cb(self, msg):
         for name, pos in zip(msg.name, msg.position):
             self.current_joints[name] = pos
+
+    def load_trajectory(self, filepath):
+        """切换当前轨迹，供单文件回放和任务状态机共同使用。"""
+        self.filepath = Path(filepath).expanduser().resolve()
+        self.source_trajectory = self._load_trajectory()
+        if not self.source_trajectory:
+            raise RuntimeError(f"无法加载轨迹: {self.filepath}")
+        self.trajectory = self.prepare_trajectory_for_playback(self.source_trajectory)
+        return self.trajectory
 
     def _load_trajectory(self):
         data = []
@@ -345,11 +499,16 @@ class DualArmPlayer(Node):
             for actual, target in zip(actual_rad, target_rad)
         )
 
-    def _wait_for_start(self, left_target_rad, right_target_rad,
-                        timeout=START_MOVE_TIMEOUT):
-        """等待所有受控机械臂到达起点，并连续多帧保持在误差范围内。"""
+    def wait_for_joint_targets(self, left_target_deg, right_target_deg,
+                               timeout=START_MOVE_TIMEOUT,
+                               tolerance_deg=START_TOLERANCE_DEG,
+                               stable_samples=START_STABLE_SAMPLES,
+                               description="目标点"):
+        """根据 joint_states 等待双臂到位，可供起点、终点和状态机复用。"""
+        left_target_rad = deg_to_rad(left_target_deg) if left_target_deg else None
+        right_target_rad = deg_to_rad(right_target_deg) if right_target_deg else None
         deadline = time.monotonic() + timeout
-        stable_samples = 0
+        stable_count = 0
         last_report = 0.0
 
         while rclpy.ok():
@@ -364,25 +523,25 @@ class DualArmPlayer(Node):
                     self._get_current_joint_array("r_joint"), right_target_rad))
 
             max_error = max(errors, default=0.0)
-            if max_error <= START_TOLERANCE_DEG:
-                stable_samples += 1
-                if stable_samples >= START_STABLE_SAMPLES:
-                    return
+            if max_error <= tolerance_deg:
+                stable_count += 1
+                if stable_count >= stable_samples:
+                    return max_error
             else:
-                stable_samples = 0
+                stable_count = 0
 
             now = time.monotonic()
             if now - last_report >= 1.0:
                 self.get_logger().info(
-                    f"等待到达轨迹起点，最大关节误差 {max_error:.2f}°")
+                    f"等待到达{description}，最大关节误差 {max_error:.2f}°")
                 last_report = now
 
             if now >= deadline:
                 raise RuntimeError(
-                    f"回到轨迹起点超时（{timeout:.0f}s），"
-                    f"最大关节误差 {max_error:.2f}°，已禁止重放")
+                    f"等待{description}超时（{timeout:.0f}s），"
+                    f"最大关节误差 {max_error:.2f}°")
 
-        raise RuntimeError("ROS2 已停止，无法确认机械臂到达轨迹起点")
+        raise RuntimeError(f"ROS2 已停止，无法确认机械臂到达{description}")
 
     def move_to_start(self, left_target_deg, right_target_deg, speed=20):
         """各发送一次官方 MoveJ，并根据关节反馈等待双臂真正到位。"""
@@ -395,7 +554,11 @@ class DualArmPlayer(Node):
         if right_target_rad is not None:
             self._send_movej(self.right_movej_pub, right_target_rad, speed=speed)
 
-        self._wait_for_start(left_target_rad, right_target_rad)
+        self.wait_for_joint_targets(
+            left_target_deg, right_target_deg, timeout=START_MOVE_TIMEOUT,
+            tolerance_deg=START_TOLERANCE_DEG,
+            stable_samples=START_STABLE_SAMPLES,
+            description="轨迹起点")
         self.get_logger().info(
             f"双臂已到达轨迹起点，并连续 {START_STABLE_SAMPLES} 帧保持在 "
             f"{START_TOLERANCE_DEG:.1f}° 误差内")
@@ -530,9 +693,13 @@ class KeyboardReader:
 def print_help():
     print("""
   按键说明:
-    R         — 开始/停止录制
-    S         — 保存录制的轨迹
-    Q         — 退出
+    R         — 开始/结束一段轨迹
+    1         — 闭合左夹爪，并记录状态
+    2         — 打开左夹爪，并记录状态
+    3         — 闭合右夹爪，并记录状态
+    4         — 打开右夹爪，并记录状态
+    S         — 保存当前任务状态机 JSON
+    Q         — 保存任务并退出
     Space     — 标记关键点 (目前仅记录, 后续可用于分段)
 """)
 
@@ -555,6 +722,7 @@ def mode_record():
     rclpy.init()
     setup_clean_console()
     node = DualArmRecorder()
+    session = TaskRecordingSession(node)
     reader = KeyboardReader()
     reader.start()
 
@@ -586,25 +754,45 @@ def mode_record():
             key = reader.read()
             for ch in key:
                 if ch == "r" or ch == "R":
-                    if node.recording:
-                        node.stop_recording()
-                    else:
-                        node.start_recording()
+                    try:
+                        if node.recording:
+                            path = session.stop_and_store_segment()
+                            clear_console_line()
+                            print(f"  已保存轨迹段: {path.name}")
+                        else:
+                            node.start_recording()
+                    except Exception as error:
+                        clear_console_line()
+                        print(f"  轨迹段操作失败: {error}")
                 elif ch == "s" or ch == "S":
-                    was_recording = node.recording
-                    if was_recording:
-                        node.stop_recording()
-                    path = node.save_to_file()
-                    if path:
+                    try:
+                        path = session.write_task()
                         clear_console_line()
-                        print(f"  已保存: {Path(path).name}  ({len(node.recorded_data)} 帧)")
-                    elif not was_recording:
+                        if path:
+                            print(f"  已保存任务: {path}")
+                        else:
+                            print("  当前任务没有可保存的状态")
+                    except Exception as error:
                         clear_console_line()
-                        print("  没有数据可保存")
-                elif ch == "q" or ch == "Q":
+                        print(f"  保存任务失败: {error}")
+                elif ch in ("1", "2", "3", "4"):
+                    clear_console_line()
                     if node.recording:
-                        node.stop_recording()
-                        node.save_to_file()
+                        print("  请先按 R 结束当前轨迹段，再操作夹爪")
+                    else:
+                        arm = "left" if ch in ("1", "2") else "right"
+                        command = "pick" if ch in ("1", "3") else "position"
+                        action = "闭合" if command == "pick" else "打开"
+                        try:
+                            print(f"  正在{action}{'左' if arm == 'left' else '右'}夹爪...",
+                                  end="", flush=True)
+                            session.record_gripper(arm, command)
+                            clear_console_line()
+                            print(f"  {'左' if arm == 'left' else '右'}夹爪已{action}并写入任务")
+                        except Exception as error:
+                            clear_console_line()
+                            print(f"  {action}夹爪失败，未写入任务: {error}")
+                elif ch == "q" or ch == "Q":
                     raise KeyboardInterrupt
                 elif ch == " ":
                     if node.recording:
@@ -615,11 +803,7 @@ def mode_record():
             if node.recording:
                 elapsed = (node.get_clock().now().nanoseconds - node.rec_start_time) / 1e9
                 fps = len(node.recorded_data) / elapsed if elapsed > 0 else 0
-                left_str = format_joints(rad_to_deg(node.left_joints)) if node.has_left else "N/A"
-                right_str = format_joints(rad_to_deg(node.right_joints))
                 hint = f"  [录制中]  {len(node.recorded_data)} 帧 | {elapsed:.1f}s | {fps:.1f} Hz"
-                hint += f"  |  左: {left_str}"
-                hint += f"  |  右: {right_str}"
                 # 用 \r 覆盖整行
                 print(f"\r{hint}\033[K", end="", flush=True)
                 status_hint = hint
@@ -631,7 +815,7 @@ def mode_record():
                 status_hint = ""
             elif not status_hint:
                 # 空闲提示一行
-                hint = "  按 [R] 录制  [S] 保存  [Space] 标记  [Q] 退出"
+                hint = "  [R]轨迹  [1/2]左闭/开  [3/4]右闭/开  [S]保存  [Q]退出"
                 print(f"\r{hint}\033[K", end="", flush=True)
                 status_hint = hint
 
@@ -641,9 +825,12 @@ def mode_record():
     except KeyboardInterrupt:
         print("")
         print("退出录制程序")
-        if node.recording:
-            node.stop_recording()
-            node.save_to_file()
+        try:
+            path = session.write_task()
+            if path:
+                print(f"任务已保存: {path}")
+        except Exception as error:
+            print(f"保存任务失败: {error}")
     finally:
         if rclpy.ok():
             rclpy.shutdown()

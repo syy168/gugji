@@ -1,0 +1,23 @@
+schema_version: 1
+defaults:
+  # 初期建议 translation_only；手眼标定和旋转补偿验证后再用 rigid_6d。
+  mode: translation_only
+  max_translation_m: 0.10
+  max_rotation_deg: 15.0
+
+keyframes:
+  - name: left_pick
+    arm: left
+    marker_id: 11
+    tool_frame: l_link6
+    taught_tool_pose:
+      translation_m: [0.30, 0.10, 0.25]
+      quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+  - name: right_pick
+    arm: right
+    marker_id: 11
+    tool_frame: r_link6
+    taught_tool_pose:
+      translation_m: [0.30, -0.10, 0.25]
+      quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]

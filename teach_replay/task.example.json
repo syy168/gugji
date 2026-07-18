@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "task_name": "dual_arm_pick_and_move",
+  "entry_state": "trajectory_1",
+  "defaults": {
+    "joint_tolerance_deg": 1.0,
+    "stable_samples": 5,
+    "trajectory_timeout_s": 60.0,
+    "gripper_timeout_s": 6.0,
+    "join_tolerance_deg": 2.0,
+    "max_state_transitions": 30,
+    "on_failure": "abort"
+  },
+  "states": {
+    "trajectory_1": {
+      "type": "trajectory",
+      "file": "../data/trajectory_1.jsonl",
+      "move_to_start": true,
+      "move_to_start_speed": 20,
+      "speed_scale": 1.0,
+      "wait_until_reached": true,
+      "next": "trajectory_2"
+    },
+    "trajectory_2": {
+      "type": "trajectory",
+      "file": "../data/trajectory_2.jsonl",
+      "move_to_start": false,
+      "speed_scale": 1.0,
+      "wait_until_reached": true,
+      "next": "close_left_gripper"
+    },
+    "close_left_gripper": {
+      "type": "gripper",
+      "arms": ["left"],
+      "command": "pick",
+      "speed": 200,
+      "force": 200,
+      "block": true,
+      "timeout_ms": 3000,
+      "wait_for_result": true,
+      "next": "close_right_gripper"
+    },
+    "close_right_gripper": {
+      "type": "gripper",
+      "arms": ["right"],
+      "command": "pick",
+      "speed": 200,
+      "force": 200,
+      "block": true,
+      "timeout_ms": 3000,
+      "wait_for_result": true,
+      "next": "grip_settle"
+    },
+    "grip_settle": {
+      "type": "wait",
+      "duration_s": 0.5,
+      "next": "trajectory_3"
+    },
+    "trajectory_3": {
+      "type": "trajectory",
+      "file": "../data/trajectory_3.jsonl",
+      "move_to_start": false,
+      "speed_scale": 1.0,
+      "wait_until_reached": true,
+      "next": "open_left_gripper"
+    },
+    "open_left_gripper": {
+      "type": "gripper",
+      "arms": ["left"],
+      "command": "position",
+      "position": 1000,
+      "block": true,
+      "timeout_ms": 3000,
+      "wait_for_result": true,
+      "next": "open_right_gripper"
+    },
+    "open_right_gripper": {
+      "type": "gripper",
+      "arms": ["right"],
+      "command": "position",
+      "position": 1000,
+      "block": true,
+      "timeout_ms": 3000,
+      "wait_for_result": true,
+      "next": "finished"
+    },
+    "finished": {
+      "type": "end",
+      "result": "success"
+    },
+    "abort": {
+      "type": "end",
+      "result": "failure",
+      "stop_arms": true
+    }
+  }
+}

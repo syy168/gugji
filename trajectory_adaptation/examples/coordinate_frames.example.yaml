@@ -1,0 +1,21 @@
+schema_version: 1
+camera_frame: camera_head_color_optical_frame
+
+# T_base_camera：相机坐标系在各机械臂基座坐标系中的位姿。
+# 以下单位矩阵只是格式示例，不是真机标定值，禁止直接用于机械臂。
+arms:
+  left:
+    base_frame: l_base_link
+    base_to_camera:
+      translation_m: [0.0, 0.0, 0.0]
+      quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
+  right:
+    base_frame: r_base_link
+    base_to_camera:
+      translation_m: [0.0, 0.0, 0.0]
+      quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+# 对固定头部相机使用 base_to_camera。
+# 对臂载相机必须分别提供测量时刻的：
+# reference_base_to_camera: {...}
+# current_base_to_camera: {...}
