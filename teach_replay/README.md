@@ -43,6 +43,17 @@ data/recorded_task_YYYYMMDD_HHMMSS/
 
 录制终端只显示帧数、时长和采样频率，不显示实时关节角。
 
+每段按 `R` 结束后会自动裁剪首尾接近静止的采样：使用约 100ms 窗口计算左右臂所有关节的最大角速度，默认活动阈值为 `0.8°/s`，并在有效动作两端各保留约 100ms 缓冲。轨迹中间的停顿不会被删除。裁剪统计会写入任务状态中的 `recording_trim`。
+
+如果整段没有达到运动阈值，或裁剪后少于 10 帧，程序会拒绝保存该段。相关参数位于 `dual_arm_teach_replay.py` 顶部：
+
+```python
+TRIM_WINDOW_FRAMES = 5
+TRIM_PADDING_FRAMES = 5
+TRIM_MOTION_THRESHOLD_DEG_S = 0.8
+TRIM_MIN_FRAMES = 10
+```
+
 ## 回放模式
 
 1. 选择要回放的轨迹文件

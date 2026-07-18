@@ -53,6 +53,13 @@ DOF = 6
 RECORD_HZ = 50
 RECORD_INTERVAL = 1.0 / RECORD_HZ
 
+# 每段录制结束后自动裁剪首尾静止区。
+# 使用约 100ms 窗口估算双臂最大关节速度，并在有效动作两端保留 100ms 缓冲。
+TRIM_WINDOW_FRAMES = 5
+TRIM_PADDING_FRAMES = 5
+TRIM_MOTION_THRESHOLD_DEG_S = 0.8
+TRIM_MIN_FRAMES = 10
+
 # 回到轨迹起点后的到位判定
 START_TOLERANCE_DEG = 1.0
 START_STABLE_SAMPLES = 5
@@ -251,6 +258,53 @@ class DualArmRecorder(Node):
         self.get_logger().info(f"已保存 {len(self.recorded_data)} 帧到 {filepath}")
         return filepath
 
+    def trim_stationary_ends(self):
+        """裁掉轨迹首尾接近静止的采样，返回裁剪统计。
+
+        活动判据取一个短窗口内左右臂所有关节的最大角速度。中间的停顿
+        不会被删除，只处理第一段有效运动之前和最后一段有效运动之后。
+        """
+        data = self.recorded_data
+        original_count = len(data)
+        window = TRIM_WINDOW_FRAMES
+        if original_count < max(TRIM_MIN_FRAMES, window + 1):
+            raise RuntimeError(f"轨迹段过短（{original_count} 帧），无法可靠裁剪")
+
+        active_intervals = []
+        for index in range(window, original_count):
+            t0, left0, right0 = data[index - window]
+            t1, left1, right1 = data[index]
+            dt = (t1 - t0) / 1e9
+            if dt <= 0:
+                continue
+            max_delta = max(
+                max(abs(a - b) for a, b in zip(left1, left0)),
+                max(abs(a - b) for a, b in zip(right1, right0)),
+            )
+            if max_delta / dt >= TRIM_MOTION_THRESHOLD_DEG_S:
+                active_intervals.append((index - window, index))
+
+        if not active_intervals:
+            raise RuntimeError(
+                f"未检测到有效运动（阈值 {TRIM_MOTION_THRESHOLD_DEG_S:.1f}°/s），"
+                "该轨迹段未保存")
+
+        start = max(0, active_intervals[0][0] - TRIM_PADDING_FRAMES)
+        end = min(original_count, active_intervals[-1][1] + TRIM_PADDING_FRAMES + 1)
+        trimmed = data[start:end]
+        if len(trimmed) < TRIM_MIN_FRAMES:
+            raise RuntimeError(f"裁剪后仅剩 {len(trimmed)} 帧，该轨迹段未保存")
+
+        self.recorded_data = trimmed
+        return {
+            "original_frames": original_count,
+            "kept_frames": len(trimmed),
+            "removed_start_frames": start,
+            "removed_end_frames": original_count - end,
+            "motion_threshold_deg_s": TRIM_MOTION_THRESHOLD_DEG_S,
+            "padding_frames": TRIM_PADDING_FRAMES,
+        }
+
     def get_status_text(self):
         lines = []
         l_status = '✓' if self.has_left else '...'
@@ -279,6 +333,7 @@ class TaskRecordingSession:
         self.recorder.stop_recording()
         if not self.recorder.recorded_data:
             raise RuntimeError("当前轨迹段没有有效双臂数据")
+        trim_info = self.recorder.trim_stationary_ends()
         self.trajectory_count += 1
         filename = f"trajectory_{self.trajectory_count:03d}.jsonl"
         path = self.recorder.save_to_file(self.directory / filename)
@@ -288,8 +343,9 @@ class TaskRecordingSession:
             "move_to_start": self.trajectory_count == 1,
             "speed_scale": 1.0,
             "wait_until_reached": True,
+            "recording_trim": trim_info,
         })
-        return path
+        return path, trim_info
 
     def record_gripper(self, arm, command):
         if command == "pick":
@@ -756,9 +812,13 @@ def mode_record():
                 if ch == "r" or ch == "R":
                     try:
                         if node.recording:
-                            path = session.stop_and_store_segment()
+                            path, trim_info = session.stop_and_store_segment()
                             clear_console_line()
-                            print(f"  已保存轨迹段: {path.name}")
+                            print(
+                                f"  已保存轨迹段: {path.name} | "
+                                f"{trim_info['original_frames']}→{trim_info['kept_frames']} 帧 "
+                                f"(首-{trim_info['removed_start_frames']}, "
+                                f"尾-{trim_info['removed_end_frames']})")
                         else:
                             node.start_recording()
                     except Exception as error:
