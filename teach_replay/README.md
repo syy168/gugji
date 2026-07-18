@@ -120,6 +120,8 @@ python3 teach_replay/dual_arm_teach_replay.py replay
 
 > 示例的 `position: 1000` 是否对应完全打开必须在现场低风险验证。驱动返回成功不等于已经确认抓住物体。
 
+夹爪消息的 `timeout_s` 按睿尔曼接口定义使用秒为单位，默认3秒；旧任务中的 `timeout_ms: 3000` 会兼容转换为3秒并输出弃用警告。力控夹取的 `force` 按官方文档限制为 `50~1000`。
+
 ## 依赖
 
 - ROS2 Humble
@@ -151,6 +153,6 @@ python3 teach_replay/dual_arm_teach_replay.py replay
 {"t": 0.000, "left": [0.0, -45.0, 45.0, ...], "right": [0.0, -45.0, 45.0, ...]}
 ```
 
-- `t`: 相对时间（秒）
+- `t`: 单调时钟产生的相对时间（秒，保存到微秒精度），不受系统校时或 ROS `/clock` 回退影响
 - `left`: 左臂 6 个关节角度（度）
 - `right`: 右臂 6 个关节角度（度）

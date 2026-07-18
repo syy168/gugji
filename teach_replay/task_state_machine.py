@@ -178,17 +178,28 @@ class TaskStateMachine(DualArmPlayer):
         arms = list(dict.fromkeys(state["arms"]))
         wait_result = bool(state.get("wait_for_result", True))
         result_timeout = float(self._setting(state, "gripper_timeout_s", 5.0))
-        message_timeout_ms = int(state.get("timeout_ms", 3000))
-        if not 0 <= message_timeout_ms <= 65535:
-            raise ValueError("timeout_ms 必须在 0~65535 范围内")
+        if "timeout_s" in state:
+            message_timeout_s = int(state["timeout_s"])
+        elif "timeout_ms" in state:
+            # 兼容旧任务：旧代码把该配置误标为毫秒，转换成官方接口的秒。
+            legacy_timeout_ms = int(state["timeout_ms"])
+            message_timeout_s = max(1, (legacy_timeout_ms + 999) // 1000)
+            self.get_logger().warn(
+                f"[{state_name}] timeout_ms 已弃用，请改为 timeout_s；"
+                f"本次按 {message_timeout_s}s 执行")
+        else:
+            message_timeout_s = 3
+        if not 1 <= message_timeout_s <= 65535:
+            raise ValueError("timeout_s 必须在 1~65535 秒范围内")
         if result_timeout <= 0:
             raise ValueError("gripper_timeout_s 必须大于 0")
 
         if command in ("pick", "pick_on"):
             speed = int(state.get("speed", 200))
             force = int(state.get("force", 200))
-            if not 1 <= speed <= 1000 or not 1 <= force <= 1000:
-                raise ValueError("夹爪 speed 和 force 必须在 1~1000 范围内")
+            if not 1 <= speed <= 1000 or not 50 <= force <= 1000:
+                raise ValueError(
+                    "夹爪 speed 必须在 1~1000、force 必须在 50~1000 范围内")
         else:
             position = int(state["position"])
             if not 1 <= position <= 1000:
@@ -204,7 +215,7 @@ class TaskStateMachine(DualArmPlayer):
                 msg = Gripperset()
                 msg.position = position
             msg.block = bool(state.get("block", True))
-            msg.timeout = message_timeout_ms
+            msg.timeout = message_timeout_s
             self.gripper_publishers[(arm, command)].publish(msg)
         self.get_logger().info(f"[{state_name}] 已发送 {command} 到 {arms}")
 

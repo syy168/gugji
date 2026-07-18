@@ -46,7 +46,7 @@
       "speed": 200,
       "force": 200,
       "block": true,
-      "timeout_ms": 3000,
+      "timeout_s": 3,
       "wait_for_result": true,
       "next": "close_right_gripper"
     },
@@ -57,7 +57,7 @@
       "speed": 200,
       "force": 200,
       "block": true,
-      "timeout_ms": 3000,
+      "timeout_s": 3,
       "wait_for_result": true,
       "next": "grip_settle"
     },
@@ -80,7 +80,7 @@
       "command": "position",
       "position": 1000,
       "block": true,
-      "timeout_ms": 3000,
+      "timeout_s": 3,
       "wait_for_result": true,
       "next": "open_right_gripper"
     },
@@ -90,7 +90,7 @@
       "command": "position",
       "position": 1000,
       "block": true,
-      "timeout_ms": 3000,
+      "timeout_s": 3,
       "wait_for_result": true,
       "next": "finished"
     },

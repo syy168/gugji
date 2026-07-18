@@ -144,7 +144,7 @@ class DualArmRecorder(Node):
 
         # 录制数据缓存
         self.recording = False
-        self.rec_start_time = 0.0
+        self.rec_start_time = 0
         self.recorded_data = []  # [(timestamp_ns, left_deg[6], right_deg[6]), ...]
         self.gripper_results = {}
 
@@ -188,7 +188,7 @@ class DualArmRecorder(Node):
         self.gripper_results[(arm, command)] = bool(msg.data)
 
     def operate_gripper(self, arm, command, speed=200, force=200,
-                        position=1000, timeout_ms=3000,
+                        position=1000, timeout_s=3,
                         result_timeout_s=6.0):
         """控制指定夹爪，并等待该侧官方 result。"""
         if self.recording:
@@ -197,6 +197,12 @@ class DualArmRecorder(Node):
             raise ValueError(f"不支持的机械臂: {arm}")
         if command not in ("pick", "position"):
             raise ValueError(f"不支持的夹爪命令: {command}")
+        if not 1 <= int(speed) <= 1000:
+            raise ValueError("夹爪 speed 必须在 1~1000 范围内")
+        if command == "pick" and not 50 <= int(force) <= 1000:
+            raise ValueError("夹爪 force 必须在 50~1000 范围内")
+        if not 1 <= int(timeout_s) <= 65535:
+            raise ValueError("夹爪 timeout_s 必须在 1~65535 秒范围内")
         self.gripper_results[(arm, command)] = None
         if command == "pick":
             msg = Gripperpick()
@@ -206,7 +212,7 @@ class DualArmRecorder(Node):
             msg = Gripperset()
             msg.position = int(position)
         msg.block = True
-        msg.timeout = int(timeout_ms)
+        msg.timeout = int(timeout_s)
         self.gripper_publishers[(arm, command)].publish(msg)
 
         deadline = time.monotonic() + result_timeout_s
@@ -224,7 +230,10 @@ class DualArmRecorder(Node):
             return
         if not self.has_left or not self.has_right:
             return
-        t = self.get_clock().now().nanoseconds
+        # 轨迹相对时间必须单调，不能使用可能因 NTP 或 /clock 回退的 ROS 时间。
+        t = time.monotonic_ns()
+        if self.recorded_data and t <= self.recorded_data[-1][0]:
+            return
         self.recorded_data.append((
             t,
             rad_to_deg(self.left_joints),
@@ -237,7 +246,7 @@ class DualArmRecorder(Node):
             return
         self.recorded_data.clear()
         self.recording = True
-        self.rec_start_time = self.get_clock().now().nanoseconds
+        self.rec_start_time = time.monotonic_ns()
         self.get_logger().info("=== 开始录制 ===")
 
     def stop_recording(self):
@@ -245,7 +254,7 @@ class DualArmRecorder(Node):
             self.get_logger().warn("未在录制")
             return
         self.recording = False
-        duration_ns = self.get_clock().now().nanoseconds - self.rec_start_time
+        duration_ns = time.monotonic_ns() - self.rec_start_time
         count = len(self.recorded_data)
         self.get_logger().info(f"=== 停止录制: {count} 帧, {duration_ns/1e9:.2f} 秒 ===")
 
@@ -260,17 +269,24 @@ class DualArmRecorder(Node):
             filepath = Path(filepath)
 
         t0 = self.recorded_data[0][0]
+        previous_saved_rel_s = -1.0
+        saved_count = 0
         with open(filepath, "w", encoding="utf-8") as f:
             for t_ns, ldeg, rdeg in self.recorded_data:
                 rel_s = (t_ns - t0) / 1e9
+                saved_rel_s = round(rel_s, 6)
+                if saved_rel_s <= previous_saved_rel_s:
+                    raise RuntimeError("录制时间戳非严格递增，拒绝保存轨迹")
+                previous_saved_rel_s = saved_rel_s
                 record = {
-                    "t": round(rel_s, 3),
+                    "t": saved_rel_s,
                     "left": [round(d, 4) for d in ldeg],
                     "right": [round(d, 4) for d in rdeg],
                 }
                 f.write(json.dumps(record) + "\n")
+                saved_count += 1
 
-        self.get_logger().info(f"已保存 {len(self.recorded_data)} 帧到 {filepath}")
+        self.get_logger().info(f"已保存 {saved_count} 帧到 {filepath}")
         return filepath
 
     def trim_stationary_ends(self):
@@ -366,21 +382,21 @@ class TaskRecordingSession:
         if command == "pick":
             self.recorder.operate_gripper(
                 arm, "pick", speed=200, force=200,
-                timeout_ms=3000, result_timeout_s=6.0)
+                timeout_s=3, result_timeout_s=6.0)
             self.steps.append({
                 "type": "gripper", "arms": [arm],
                 "command": "pick", "speed": 200, "force": 200,
-                "block": True, "timeout_ms": 3000,
+                "block": True, "timeout_s": 3,
                 "wait_for_result": True,
             })
         elif command == "position":
             self.recorder.operate_gripper(
                 arm, "position", position=1000,
-                timeout_ms=3000, result_timeout_s=6.0)
+                timeout_s=3, result_timeout_s=6.0)
             self.steps.append({
                 "type": "gripper", "arms": [arm],
                 "command": "position", "position": 1000,
-                "block": True, "timeout_ms": 3000,
+                "block": True, "timeout_s": 3,
                 "wait_for_result": True,
             })
         else:
@@ -1056,7 +1072,7 @@ def mode_record():
 
             # --- 状态行刷新 ---
             if node.recording:
-                elapsed = (node.get_clock().now().nanoseconds - node.rec_start_time) / 1e9
+                elapsed = (time.monotonic_ns() - node.rec_start_time) / 1e9
                 fps = len(node.recorded_data) / elapsed if elapsed > 0 else 0
                 hint = f"  [录制中]  {len(node.recorded_data)} 帧 | {elapsed:.1f}s | {fps:.1f} Hz"
                 # 用 \r 覆盖整行
