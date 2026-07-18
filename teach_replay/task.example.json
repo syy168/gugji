@@ -8,6 +8,7 @@
     "trajectory_timeout_s": 60.0,
     "gripper_timeout_s": 6.0,
     "join_tolerance_deg": 2.0,
+    "speed_scale": 0.5,
     "max_state_transitions": 30,
     "on_failure": "abort"
   },
@@ -26,7 +27,7 @@
       "file": "../data/trajectory_1.jsonl",
       "move_to_start": true,
       "move_to_start_speed": 20,
-      "speed_scale": 1.0,
+      "speed_scale": 0.5,
       "wait_until_reached": true,
       "next": "trajectory_2"
     },
@@ -34,7 +35,7 @@
       "type": "trajectory",
       "file": "../data/trajectory_2.jsonl",
       "move_to_start": false,
-      "speed_scale": 1.0,
+      "speed_scale": 0.5,
       "wait_until_reached": true,
       "next": "close_left_gripper"
     },
@@ -69,7 +70,7 @@
       "type": "trajectory",
       "file": "../data/trajectory_3.jsonl",
       "move_to_start": false,
-      "speed_scale": 1.0,
+      "speed_scale": 0.5,
       "wait_until_reached": true,
       "next": "open_left_gripper"
     },

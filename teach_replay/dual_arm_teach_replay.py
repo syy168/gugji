@@ -45,6 +45,8 @@ import logging
 import termios
 import fcntl
 
+from trajectory_smoothing import smooth_dual_arm_trajectory
+
 
 # ============================================================
 DEFAULT_LEFT_NS = "left_arm_controller"
@@ -76,6 +78,10 @@ CONTROLLER_SERVER_TIMEOUT_S = 10.0
 CONTROLLER_RESULT_MARGIN_S = 30.0
 MAX_RECORDED_STEP_DEG = 8.0
 MAX_SEGMENT_START_ERROR_DEG = 2.0
+DEFAULT_PLAYBACK_SPEED_SCALE = 0.5
+SMOOTHING_ENABLED = True
+SMOOTHING_LOCKED_EDGE_FRAMES = 5
+SMOOTHING_MAX_CORRECTION_DEG = 0.3
 
 
 # ============================================================
@@ -350,7 +356,7 @@ class TaskRecordingSession:
             "type": "trajectory",
             "file": filename,
             "move_to_start": self.trajectory_count == 1,
-            "speed_scale": 1.0,
+            "speed_scale": DEFAULT_PLAYBACK_SPEED_SCALE,
             "wait_until_reached": True,
             "recording_trim": trim_info,
         })
@@ -507,7 +513,7 @@ class DualArmPlayer(Node):
         最终仍输出与 source_trajectory 相同结构的关节轨迹。这样底层官方
         CANFD 发送逻辑无需感知视觉和运动学细节。
         """
-        return [
+        unchanged = [
             {
                 "t": point["t"],
                 "left_deg": (list(point["left_deg"])
@@ -516,6 +522,20 @@ class DualArmPlayer(Node):
             }
             for point in source_trajectory
         ]
+        if not SMOOTHING_ENABLED:
+            return unchanged
+        smoothed, reports = smooth_dual_arm_trajectory(
+            unchanged,
+            locked_edge_frames=SMOOTHING_LOCKED_EDGE_FRAMES,
+            max_correction_deg=SMOOTHING_MAX_CORRECTION_DEG)
+        for arm_key, report in reports.items():
+            arm_name = "左臂" if arm_key == "left_deg" else "右臂"
+            self.get_logger().info(
+                f"{arm_name} SG平滑: 修改 {report['changed_frames']}/"
+                f"{report['frames']} 帧，最大修正 "
+                f"{report['max_correction_deg']:.4f}°，平均修正 "
+                f"{report['mean_correction_deg']:.4f}°")
+        return smoothed
 
     def _wait_init(self):
         # 检查是否收到了左右臂各 6 个关节
@@ -785,11 +805,12 @@ class DualArmPlayer(Node):
         goal.trajectory = trajectory
         return goal
 
-    def playback(self, speed_scale=1.0, segment_confirm=False, confirm_fn=None):
+    def playback(self, speed_scale=DEFAULT_PLAYBACK_SPEED_SCALE,
+                 segment_confirm=False, confirm_fn=None):
         """执行轨迹回放
 
         参数:
-            speed_scale: 速度倍率 (1.0 = 录制速度)
+            speed_scale: 速度倍率 (1.0 = 录制速度，默认 0.5 = 半速)
             segment_confirm: 是否分段确认
             confirm_fn: 可选确认回调 (seg_idx, total_segs) -> bool
         """
@@ -1171,7 +1192,9 @@ def mode_replay():
                 f"\n连续执行整条轨迹 ({total_frames} 帧)? "
                 "(s=确认, 其他=取消): ").strip().lower()
             if inp == "s":
-                node.playback(speed_scale=1.0, segment_confirm=False)
+                node.playback(
+                    speed_scale=DEFAULT_PLAYBACK_SPEED_SCALE,
+                    segment_confirm=False)
 
     except KeyboardInterrupt:
         print("\n\n回放中断")

@@ -23,7 +23,7 @@ except ImportError as error:
     ExecTask = Direction = Type = None
     WOOSH_IMPORT_ERROR = error
 
-from dual_arm_teach_replay import DualArmPlayer
+from dual_arm_teach_replay import DEFAULT_PLAYBACK_SPEED_SCALE, DualArmPlayer
 
 
 ARM_NAMES = ("left", "right")
@@ -152,7 +152,8 @@ class TaskStateMachine(DualArmPlayer):
         timeout = float(self._setting(state, "trajectory_timeout_s", 60.0))
         tolerance = float(self._setting(state, "joint_tolerance_deg", 1.0))
         stable_samples = int(self._setting(state, "stable_samples", 5))
-        speed_scale = float(state.get("speed_scale", 1.0))
+        speed_scale = float(self._setting(
+            state, "speed_scale", DEFAULT_PLAYBACK_SPEED_SCALE))
 
         self.get_logger().info(f"[{state_name}] 加载轨迹 {path.name} ({len(self.trajectory)} 帧)")
         if move_to_start:
