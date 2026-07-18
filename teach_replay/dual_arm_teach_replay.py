@@ -35,6 +35,7 @@ import sys
 import threading
 from datetime import datetime
 from pathlib import Path
+import sys
 
 
 # ============================================================
@@ -442,6 +443,7 @@ def mode_record():
             break
 
     # 显示循环
+    first_display = True
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.05)
@@ -457,8 +459,6 @@ def mode_record():
                 elif ch == "s" or ch == "S":
                     node.stop_recording()
                     path = node.save_to_file()
-                    if path:
-                        print(f"  文件: {path}")
                 elif ch == "q" or ch == "Q":
                     if node.recording:
                         node.stop_recording()
@@ -468,13 +468,17 @@ def mode_record():
                     print("  [标记] 关键点已记录 (帧 {})".format(len(node.recorded_data)))
 
             # 显示状态（隔一段时间刷新）
-            print("\n" + "-" * 40)
+            if first_display:
+                first_display = False
+            else:
+                sys.stdout.write("\033[3A\033[J")
             print(node.get_status_text())
             print("  R:录制/停止  S:保存  Space:标记  Q:退出")
+            sys.stdout.flush()
             time.sleep(0.2)
 
     except KeyboardInterrupt:
-        print("\n\n退出录制程序")
+        print("\n退出录制程序")
         if node.recording:
             node.stop_recording()
             node.save_to_file()
