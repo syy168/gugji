@@ -68,6 +68,12 @@ def format_joints(deg_list):
     return " ".join(f"J{i+1}:{deg_list[i]:7.2f}" for i in range(min(len(deg_list), DOF)))
 
 
+def format_joints_rows(deg_list):
+    """返回两行紧凑的关节显示，每行3个关节"""
+    parts = [f"J{i+1}:{deg_list[i]:7.2f}" for i in range(min(len(deg_list), DOF))]
+    return " ".join(parts[:3]), " ".join(parts[3:])
+
+
 # ============================================================
 # 录制节点
 # ============================================================
@@ -165,14 +171,10 @@ class DualArmRecorder(Node):
 
     def get_status_text(self):
         lines = []
-        lines.append(f"状态: {'● 录制中' if self.recording else '○ 待机'}")
         l_status = '✓' if self.has_left else '...'
         r_status = '✓' if self.has_right else '...'
-        lines.append(f"左臂[{l_status}]  右臂[{r_status}]  帧数:{len(self.recorded_data)}")
-        if self.has_left:
-            lines.append(f"  左: {format_joints(rad_to_deg(self.left_joints))}")
-        if self.has_right:
-            lines.append(f"  右: {format_joints(rad_to_deg(self.right_joints))}")
+        rec = '●录制' if self.recording else '○待机'
+        lines.append(f"[{rec}] 左[{l_status}] 右[{r_status}] 帧:{len(self.recorded_data)}")
         return "\n".join(lines)
 
 
