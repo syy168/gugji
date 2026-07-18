@@ -56,10 +56,19 @@ TRIM_MIN_FRAMES = 10
 
 ## 回放模式
 
-1. 选择要回放的轨迹文件
-2. 确认后通过一次 `MoveJ` 移动到轨迹起点
-3. 根据左右臂关节反馈等待双臂稳定到位
-4. 通过官方 `movej_canfd_cmd` 角度透传接口，按记录时间戳逐段回放（分 5 段）
+运行 `python3 dual_arm_teach_replay.py replay` 后会同时扫描：
+
+- `data/*/task.json`：新版录制生成的任务目录；
+- `data/dual_arm_trajectory_*.jsonl`：改造前的旧版单轨迹文件。
+
+菜单示例：
+
+```text
+[0] [任务] recorded_task_20260718_153000_123  (3段轨迹, 4个夹爪动作)
+[1] [单轨迹] dual_arm_trajectory_20260717_120000.jsonl  (125.3 KB)
+```
+
+选择“任务”后要求输入 `RUN`，随后按 `task.json` 执行全部轨迹和独立夹爪状态；选择“单轨迹”则沿用原来的流程：MoveJ 回起点、反馈到位、分 5 段确认并通过官方 `movej_canfd_cmd` 按时间戳回放。
 
 `prepare_trajectory_for_playback()` 是后续视觉偏移适配的接入点。视觉、TF、IK 和插值模块最终仍需生成相同格式的双臂关节轨迹，底层透传接口保持不变。
 
@@ -75,6 +84,12 @@ TRIM_MIN_FRAMES = 10
 ```bash
 cp teach_replay/task.example.json teach_replay/task.local.json
 python3 teach_replay/task_state_machine.py teach_replay/task.local.json
+```
+
+也可以不直接调用状态机，通过统一 replay 菜单选择任务：
+
+```bash
+python3 teach_replay/dual_arm_teach_replay.py replay
 ```
 
 程序要求输入 `RUN` 后才会开始。轨迹路径相对于任务 JSON 解析。通常只有第一条轨迹设置 `move_to_start: true`；后续轨迹会检查当前位置与轨迹起点的衔接误差。每条轨迹结束后等待双臂到位；每个夹爪状态必须且只能指定左侧或右侧，等待该侧官方 result。失败默认进入 `abort` 并发送 `move_stop_cmd`。

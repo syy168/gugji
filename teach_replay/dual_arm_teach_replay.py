@@ -760,17 +760,54 @@ def print_help():
 """)
 
 
-def list_saved_files():
-    """列出 data/ 目录下所有保存的轨迹文件"""
-    files = sorted(RECORD_DIR.glob("dual_arm_trajectory_*.jsonl"))
-    if not files:
-        print("  (暂无保存的轨迹文件)")
+def list_replay_entries():
+    """同时发现新版任务目录和旧版单轨迹文件。"""
+    entries = []
+
+    # 新版 record 会在独立目录生成 task.json；也兼容用户复制或改名的任务目录。
+    for task_path in sorted(RECORD_DIR.glob("*/task.json")):
+        try:
+            with open(task_path, "r", encoding="utf-8") as stream:
+                task = json.load(stream)
+            if task.get("schema_version") != 1 or not isinstance(task.get("states"), dict):
+                continue
+            trajectory_count = sum(
+                1 for state in task["states"].values()
+                if state.get("type") == "trajectory")
+            gripper_count = sum(
+                1 for state in task["states"].values()
+                if state.get("type") == "gripper")
+            entries.append({
+                "type": "task",
+                "path": task_path,
+                "name": str(task.get("task_name", task_path.parent.name)),
+                "summary": f"{trajectory_count}段轨迹, {gripper_count}个夹爪动作",
+            })
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            print(f"  [跳过] 无法读取任务 {task_path}: {error}")
+
+    # 兼容改造前保存在 data/ 根目录的单个轨迹。
+    for trajectory_path in sorted(RECORD_DIR.glob("dual_arm_trajectory_*.jsonl")):
+        entries.append({
+            "type": "trajectory",
+            "path": trajectory_path,
+            "name": trajectory_path.name,
+            "summary": f"{trajectory_path.stat().st_size / 1024:.1f} KB",
+        })
+
+    if not entries:
+        print("  (暂无可用任务或轨迹文件)")
         return []
-    print("  可用的轨迹文件:")
-    for i, f in enumerate(files):
-        size = f.stat().st_size
-        print(f"  [{i}] {f.name}  ({size/1024:.1f} KB)")
-    return files
+    print("  可用的录制结果:")
+    for index, entry in enumerate(entries):
+        label = "任务" if entry["type"] == "task" else "单轨迹"
+        print(f"  [{index}] [{label}] {entry['name']}  ({entry['summary']})")
+    return entries
+
+
+def list_saved_files():
+    """保留旧接口，只返回 data/ 根目录下的单轨迹文件。"""
+    return sorted(RECORD_DIR.glob("dual_arm_trajectory_*.jsonl"))
 
 
 def mode_record():
@@ -896,14 +933,52 @@ def mode_record():
             rclpy.shutdown()
 
 
+def replay_recorded_task(task_path):
+    """从 replay 菜单执行新版录制目录中的 task.json。"""
+    # task_state_machine 复用本文件中的 DualArmPlayer。脚本直接运行时先注册
+    # 当前模块别名，避免 Python 以另一个模块名再次加载本文件。
+    sys.modules.setdefault("dual_arm_teach_replay", sys.modules[__name__])
+    from task_state_machine import TaskStateMachine, load_task
+
+    task, resolved_path = load_task(task_path)
+    answer = input(
+        f"\n即将执行任务 {task.get('task_name', resolved_path.parent.name)}，"
+        "输入 RUN 确认: ").strip()
+    if answer != "RUN":
+        print("已取消")
+        return
+
+    rclpy.init()
+    node = None
+    result = "failure"
+    try:
+        node = TaskStateMachine(task, resolved_path)
+        print("等待双臂关节状态...")
+        node.wait_ready(timeout=10.0)
+        result = node.run_task()
+        print(f"任务结束: {result}")
+    except KeyboardInterrupt:
+        print("\n任务被用户中断")
+        if node is not None:
+            node.stop_arms()
+    except Exception as error:
+        print(f"任务异常: {error}")
+        if node is not None:
+            node.stop_arms()
+    finally:
+        if node is not None:
+            print(f"执行日志: {node.save_history(result)}")
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
 def mode_replay():
-    """回放模式"""
-    # 列出可用文件
+    """回放新版任务目录或兼容旧版单轨迹文件。"""
     print("\n" + "=" * 60)
-    print("  双臂轨迹回放程序")
+    print("  双臂任务 / 轨迹回放程序")
     print("=" * 60)
-    files = list_saved_files()
-    if not files:
+    entries = list_replay_entries()
+    if not entries:
         return
 
     while True:
@@ -913,16 +988,21 @@ def mode_replay():
         if not choice.isdigit():
             continue
         idx = int(choice)
-        if 0 <= idx < len(files):
+        if 0 <= idx < len(entries):
             break
         print("编号无效")
 
-    filepath = str(files[idx])
+    entry = entries[idx]
+    if entry["type"] == "task":
+        replay_recorded_task(entry["path"])
+        return
+
+    filepath = str(entry["path"])
 
     rclpy.init()
     try:
         node = DualArmPlayer(filepath)
-        print(f"加载轨迹: {files[idx].name}")
+        print(f"加载轨迹: {entry['path'].name}")
         print("等待关节状态...")
         node.wait_ready()
 
