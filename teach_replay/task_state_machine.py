@@ -10,14 +10,24 @@ from datetime import datetime
 from pathlib import Path
 
 import rclpy
+from action_msgs.msg import GoalStatus
+from rclpy.action import ActionClient
 from rm_ros_interfaces.msg import Gripperpick, Gripperset
 from std_msgs.msg import Bool, Empty
+
+try:
+    from woosh_robot_msgs.action import ExecTask
+    from woosh_task_msgs.msg import Direction, Type
+    WOOSH_IMPORT_ERROR = None
+except ImportError as error:
+    ExecTask = Direction = Type = None
+    WOOSH_IMPORT_ERROR = error
 
 from dual_arm_teach_replay import DualArmPlayer
 
 
 ARM_NAMES = ("left", "right")
-STATE_TYPES = ("trajectory", "gripper", "wait", "end")
+STATE_TYPES = ("trajectory", "gripper", "navigation", "wait", "end")
 
 
 def load_task(path):
@@ -49,6 +59,12 @@ def load_task(path):
                     f"夹爪状态 {name}.arms 必须且只能指定一个机械臂: left 或 right")
             if state.get("command") not in ("pick", "pick_on", "position"):
                 raise ValueError(f"夹爪状态 {name}.command 无效")
+        if state_type == "navigation":
+            mark_no = state.get("mark_no")
+            if not isinstance(mark_no, int) or isinstance(mark_no, bool) or mark_no < 0:
+                raise ValueError(f"导航状态 {name}.mark_no 必须是非负整数")
+            if float(state.get("timeout_s", 180.0)) <= 0:
+                raise ValueError(f"导航状态 {name}.timeout_s 必须大于 0")
     return task, task_path
 
 
@@ -75,6 +91,11 @@ class TaskStateMachine(DualArmPlayer):
         self.defaults = task.get("defaults", {})
         self.gripper_results = {}
         self.history = []
+        self.navigation_client = None
+        if ExecTask is not None:
+            self.navigation_client = ActionClient(
+                self, ExecTask, "/woosh_robot/robot/ExecTask")
+        self.active_navigation_goal = None
 
         self.gripper_publishers = {}
         self.stop_publishers = {}
@@ -210,10 +231,88 @@ class TaskStateMachine(DualArmPlayer):
         while rclpy.ok() and time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=min(0.05, deadline - time.monotonic()))
 
+    def _wait_future(self, future, timeout_s, description):
+        deadline = time.monotonic() + timeout_s
+        while rclpy.ok() and not future.done() and time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if not future.done():
+            raise TimeoutError(f"{description}超时 ({timeout_s:.1f}s)")
+        error = future.exception()
+        if error is not None:
+            raise RuntimeError(f"{description}异常: {error}")
+        return future.result()
+
+    def cancel_navigation(self):
+        goal = self.active_navigation_goal
+        if goal is None:
+            return
+        try:
+            future = goal.cancel_goal_async()
+            self._wait_future(future, 3.0, "取消导航")
+            self.get_logger().warn("已请求取消当前底盘导航任务")
+        except Exception as error:
+            self.get_logger().error(f"取消底盘导航失败: {error}")
+        finally:
+            self.active_navigation_goal = None
+
+    def execute_navigation(self, state_name, state):
+        if self.navigation_client is None:
+            raise RuntimeError(
+                "任务包含 navigation 状态，但未安装 Woosh ROS2 消息包: "
+                f"{WOOSH_IMPORT_ERROR}")
+        server_timeout = float(state.get("server_timeout_s", 10.0))
+        timeout = float(state.get("timeout_s", 180.0))
+        if not self.navigation_client.wait_for_server(timeout_sec=server_timeout):
+            raise TimeoutError(
+                f"Woosh ExecTask Action 服务未在 {server_timeout:.1f}s 内上线")
+
+        goal = ExecTask.Goal()
+        # 旧 Woosh 实现使用秒级 Unix 时间，兼容可能为 int32 的 task_id 字段。
+        goal.arg.task_id = int(time.time())
+        goal.arg.mark_no = int(state["mark_no"])
+        goal.arg.type = Type()
+        goal.arg.type.value = int(state.get("task_type", 1))
+        goal.arg.direction = Direction()
+        goal.arg.direction.value = int(state.get("direction", 0))
+        goal.arg.has_field = int(state.get("has_field", 255))
+        goal.arg.task_type_no = int(state.get("task_type_no", 0))
+
+        self.get_logger().info(
+            f"[{state_name}] 请求导航到预设点 mark_no={goal.arg.mark_no}")
+        send_future = self.navigation_client.send_goal_async(goal)
+        goal_handle = self._wait_future(send_future, server_timeout, "等待导航任务接受")
+        if not goal_handle.accepted:
+            raise RuntimeError("Woosh 拒绝导航任务")
+
+        self.active_navigation_goal = goal_handle
+        try:
+            result_future = goal_handle.get_result_async()
+            wrapped_result = self._wait_future(result_future, timeout, "等待导航完成")
+            if wrapped_result.status != GoalStatus.STATUS_SUCCEEDED:
+                raise RuntimeError(
+                    f"导航未成功，Action status={wrapped_result.status}")
+            self.get_logger().info(
+                f"[{state_name}] 已到达预设点 mark_no={goal.arg.mark_no}")
+        except TimeoutError:
+            self.cancel_navigation()
+            raise
+        finally:
+            self.active_navigation_goal = None
+
+        settle = float(state.get("settle_time_s", 0.0))
+        if settle < 0:
+            raise ValueError("settle_time_s 不能为负数")
+        if settle > 0:
+            self.execute_wait(state_name, {"duration_s": settle})
+
     def stop_arms(self):
         for publisher in self.stop_publishers.values():
             publisher.publish(Empty())
         self.get_logger().error("已向左右臂发送 move_stop_cmd")
+
+    def abort_motion(self):
+        self.cancel_navigation()
+        self.stop_arms()
 
     def run_task(self):
         current = self.task["entry_state"]
@@ -234,12 +333,14 @@ class TaskStateMachine(DualArmPlayer):
                     self.execute_trajectory(current, state)
                 elif state["type"] == "gripper":
                     self.execute_gripper(current, state)
+                elif state["type"] == "navigation":
+                    self.execute_navigation(current, state)
                 elif state["type"] == "wait":
                     self.execute_wait(current, state)
                 elif state["type"] == "end":
                     final_result = str(state.get("result", "success"))
                     if bool(state.get("stop_arms", False)):
-                        self.stop_arms()
+                        self.abort_motion()
                     record["status"] = "completed"
                     record["finished"] = datetime.now().isoformat(timespec="milliseconds")
                     self.history.append(record)
@@ -252,7 +353,7 @@ class TaskStateMachine(DualArmPlayer):
                 self.get_logger().error(f"状态 [{current}] 失败: {error}")
                 failure_state = state.get("on_failure", self.defaults.get("on_failure"))
                 if failure_state is None:
-                    self.stop_arms()
+                    self.abort_motion()
                     raise
                 current = failure_state
             finally:
@@ -295,11 +396,11 @@ def main():
     except KeyboardInterrupt:
         print("\n任务被用户中断")
         if node is not None:
-            node.stop_arms()
+            node.abort_motion()
     except Exception as error:
         print(f"任务异常: {error}")
         if node is not None:
-            node.stop_arms()
+            node.abort_motion()
     finally:
         if node is not None:
             print(f"日志: {node.save_history(result)}")

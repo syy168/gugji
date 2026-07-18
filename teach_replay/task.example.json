@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "task_name": "dual_arm_pick_and_move",
-  "entry_state": "trajectory_1",
+  "entry_state": "navigate_to_workstation",
   "defaults": {
     "joint_tolerance_deg": 1.0,
     "stable_samples": 5,
@@ -12,6 +12,15 @@
     "on_failure": "abort"
   },
   "states": {
+    "navigate_to_workstation": {
+      "type": "navigation",
+      "mark_no": 1,
+      "task_type": 1,
+      "direction": 0,
+      "timeout_s": 180.0,
+      "settle_time_s": 1.0,
+      "next": "trajectory_1"
+    },
     "trajectory_1": {
       "type": "trajectory",
       "file": "../data/trajectory_1.jsonl",

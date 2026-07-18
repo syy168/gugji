@@ -74,10 +74,10 @@ TRIM_MIN_FRAMES = 10
 
 ## JSON 任务状态机
 
-`task_state_machine.py` 将多条轨迹、夹爪动作和等待组合为可配置任务：
+`task_state_machine.py` 将底盘导航、多条轨迹、夹爪动作和等待组合为可配置任务：
 
 ```text
-轨迹1 → 轨迹2 → 左夹爪闭合 → 右夹爪闭合
+导航到工作点 → 轨迹1 → 轨迹2 → 左夹爪闭合 → 右夹爪闭合
 → 等待稳定 → 轨迹3 → 左夹爪打开 → 右夹爪打开
 ```
 
@@ -92,7 +92,7 @@ python3 teach_replay/task_state_machine.py teach_replay/task.local.json
 python3 teach_replay/dual_arm_teach_replay.py replay
 ```
 
-程序要求输入 `RUN` 后才会开始。轨迹路径相对于任务 JSON 解析。通常只有第一条轨迹设置 `move_to_start: true`；后续轨迹会检查当前位置与轨迹起点的衔接误差。每条轨迹结束后等待双臂到位；每个夹爪状态必须且只能指定左侧或右侧，等待该侧官方 result。失败默认进入 `abort` 并发送 `move_stop_cmd`。
+程序要求输入 `RUN` 后才会开始。轨迹路径相对于任务 JSON 解析。通常只有第一条轨迹设置 `move_to_start: true`；后续轨迹会检查当前位置与轨迹起点的衔接误差。每条轨迹结束后等待双臂到位；每个夹爪状态必须且只能指定左侧或右侧，等待该侧官方 result。失败默认进入 `abort`：取消尚在执行的导航并向双臂发送 `move_stop_cmd`。
 
 支持的状态类型：
 
@@ -100,6 +100,7 @@ python3 teach_replay/dual_arm_teach_replay.py replay
 |------|------|
 | `trajectory` | 加载 JSONL、检查衔接、按时间戳透传并等待终点 |
 | `gripper` | 执行 `pick`、`pick_on` 或 `position` 并等待结果 |
+| `navigation` | 通过 Woosh `ExecTask` 导航到后台预设点 `mark_no`，等待成功或超时取消 |
 | `wait` | 保持 ROS 回调处理的定时等待 |
 | `end` | 结束任务，可配置停止双臂 |
 
@@ -111,6 +112,7 @@ python3 teach_replay/dual_arm_teach_replay.py replay
 
 - ROS2 Humble
 - `rm_ros_interfaces`（Movej、Jointpos、Gripperpick、Gripperset 消息）
+- 导航状态额外依赖 `woosh_robot_msgs`、`woosh_task_msgs` 和 `action_msgs`
 - rclpy, sensor_msgs
 
 ## 数据格式
