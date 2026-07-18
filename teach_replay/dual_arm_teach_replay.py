@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
 """
@@ -31,11 +31,9 @@ import os
 import json
 import csv
 import select
-import sys
 import threading
 from datetime import datetime
 from pathlib import Path
-import sys
 
 
 # ============================================================
@@ -443,7 +441,6 @@ def mode_record():
             break
 
     # 显示循环
-    first_display = True
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.05)
@@ -467,15 +464,7 @@ def mode_record():
                 elif ch == " ":
                     print("  [标记] 关键点已记录 (帧 {})".format(len(node.recorded_data)))
 
-            # 显示状态（隔一段时间刷新）
-            if first_display:
-                first_display = False
-            else:
-                sys.stdout.write("\033[3A\033[J")
-            print(node.get_status_text())
-            print("  R:录制/停止  S:保存  Space:标记  Q:退出")
-            sys.stdout.flush()
-            time.sleep(0.2)
+            time.sleep(0.1)
 
     except KeyboardInterrupt:
         print("\n退出录制程序")
